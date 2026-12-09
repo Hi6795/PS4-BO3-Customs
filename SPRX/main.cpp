@@ -49,66 +49,45 @@ uintptr_t WaitForBlackOps3()
 }
 }
 
-extern "C" const char* sceKernelGetFsSandboxRandomWord();
-
 static void* start_thread(void*)
 {
-   const uintptr_t base = WaitForBlackOps3();
+    const uintptr_t base = WaitForBlackOps3();
 
-   if (!base)
+    if (!base)
         return nullptr;
 
-   const char* rand = sceKernelGetFsSandboxRandomWord();
-
-   char path[256 * 2];
-   snprintf(path, sizeof(path), "/%s/common/lib/libSceNotification.sprx", rand);
-
-   bool is_ps5 = false;
-   int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
-   constexpr size_t kDriveCount = sizeof(k_driveRoots) / sizeof(k_driveRoots[0]);
+    constexpr size_t kDriveCount = sizeof(k_driveRoots) / sizeof(k_driveRoots[0]);
 #ifdef _DEBUG
-   int mountResults[kDriveCount] = {};
+    int mountResults[kDriveCount] = {};
 #endif
 
-   if (fd >= 0)
-   {
-       is_ps5 = true;
-       sceKernelClose(fd);
-   }
+    for (size_t i = 0; i < kDriveCount; ++i)
+    {
+        const char* const drive = k_driveRoots[i];
+        char mnt[128];
+        int len = snprintf(mnt, sizeof(mnt), "/mnt/%s", drive);
 
-   if (!is_ps5)
-   {
-       for (size_t i = 0; i < kDriveCount; ++i)
-       {
-           const char* const drive = k_driveRoots[i];
-           char mnt[128];
-           int len = snprintf(mnt, sizeof(mnt), "/mnt/%s", drive);
-
-           if (len < 0 || static_cast<size_t>(len) >= sizeof(mnt))
-               continue;
+        if (len < 0 || static_cast<size_t>(len) >= sizeof(mnt))
+            continue;
 
 #ifdef _DEBUG
-           mountResults[i] = jbc_mount_in_sandbox(mnt, drive);
+        mountResults[i] = jbc_mount_in_sandbox(mnt, drive);
 #else
-           jbc_mount_in_sandbox(mnt, drive);
+        jbc_mount_in_sandbox(mnt, drive);
 #endif
-       }
-   }
+    }
 
     T7Log_Install(base);
 #ifdef _DEBUG
     T7Log_Write("[Build] BO3-Customs-v4.00.1-dev.21-DEBUG");
-    if (!is_ps5)
+    for (size_t i = 0; i < kDriveCount; ++i)
     {
-        for (size_t i = 0; i < kDriveCount; ++i)
-        {
-            char root[96];
-            snprintf(root, sizeof(root), "/%s/BO3-Customs", k_driveRoots[i]);
-            SceKernelStat st{};
-            const bool accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
-            T7Log_Write("[Storage] /%s <- /mnt/%s: mount result=%d, BO3-Customs=%s",
-                        k_driveRoots[i], k_driveRoots[i], mountResults[i], accessible ? "accessible" : "not found");
-        }
+        char root[96];
+        snprintf(root, sizeof(root), "/%s/BO3-Customs", k_driveRoots[i]);
+        SceKernelStat st{};
+        const bool accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
+        T7Log_Write("[Storage] /%s <- /mnt/%s: mount result=%d, BO3-Customs=%s",
+                    k_driveRoots[i], k_driveRoots[i], mountResults[i], accessible ? "accessible" : "not found");
     }
 #endif
     T7Maps_Install(base);
