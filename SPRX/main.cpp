@@ -52,73 +52,73 @@ uintptr_t WaitForBlackOps3()
 
 static void* start_thread(void*)
 {
-    const uintptr_t base = WaitForBlackOps3();
+   const uintptr_t base = WaitForBlackOps3();
 
-    if (!base)
+   if (!base)
         return nullptr;
 
-    constexpr size_t kDriveCount = sizeof(k_driveRoots) / sizeof(k_driveRoots[0]);
+   constexpr size_t kDriveCount = sizeof(k_driveRoots) / sizeof(k_driveRoots[0]);
 #ifdef _DEBUG
-    int mountResults[kDriveCount] = {};
+   int mountResults[kDriveCount] = {};
 #endif
 
-    const bool ps5 = IsPs5();
+   const bool ps5 = IsPs5();
 
-    for (size_t i = 0; i < kDriveCount; ++i)
-    {
-        const char* const drive = k_driveRoots[i];
-        char mnt[128];
-        int len = snprintf(mnt, sizeof(mnt), "/mnt/%s", drive);
+   for (size_t i = 0; i < kDriveCount; ++i)
+   {
+       const char* const drive = k_driveRoots[i];
+       char mnt[128];
+       int len = snprintf(mnt, sizeof(mnt), "/mnt/%s", drive);
 
-        if (len < 0 || static_cast<size_t>(len) >= sizeof(mnt))
-            continue;
+       if (len < 0 || static_cast<size_t>(len) >= sizeof(mnt))
+           continue;
 
-        // libjbc syscall 11 (kexec + rep movsb) crashes on PS5 backwards compatibility.
-        // On PS5, nmount (syscall 378) is blocked at the ABI boundary even with root creds.
-        // The only working approach is kernel-side nullfs mount (ShadowMountPlus, PS5-Suite).
-        // On PS5: skip mount; check if /usbX is already accessible via kernel payload.
-        // On PS4: use libjbc's jbc_mount_in_sandbox as before.
+       // libjbc syscall 11 (kexec + rep movsb) crashes on PS5 backwards compatibility.
+       // On PS5, nmount (syscall 378) is blocked at the ABI boundary even with root creds.
+       // The only working approach is kernel-side nullfs mount (ShadowMountPlus, PS5-Suite).
+       // On PS5: skip mount; check if /usbX is already accessible via kernel payload.
+       // On PS4: use libjbc's jbc_mount_in_sandbox as before.
 #ifdef _DEBUG
-        if (ps5)
-        {
-            mountResults[i] = -1; // mount skipped on PS5
-        }
-        else
-            mountResults[i] = jbc_mount_in_sandbox(mnt, drive);
+       if (ps5)
+       {
+           mountResults[i] = -1; // mount skipped on PS5
+       }
+       else
+           mountResults[i] = jbc_mount_in_sandbox(mnt, drive);
 #else
-        if (ps5)
-        {
-            // mount skipped on PS5
-        }
-        else
-            jbc_mount_in_sandbox(mnt, drive);
+       if (ps5)
+       {
+           // mount skipped on PS5
+       }
+       else
+           jbc_mount_in_sandbox(mnt, drive);
 #endif
-    }
+   }
 
-    T7Log_Install(base);
+   T7Log_Install(base);
 #ifdef _DEBUG
-    T7Log_Write("[Build] BO3-Customs-v4.00.1-dev.21-DEBUG");
-    if (ps5)
-    {
-        T7Log_Write("[PS5] USB mount requires kernel-side nullfs (run ShadowMountPlus or PS5-Suite payload first)");
-        T7Log_Write("[PS5] Skipping mount syscalls; checking /usbX and /mnt/usbX accessibility...");
-    }
-    for (size_t i = 0; i < kDriveCount; ++i)
-    {
-        char root[96];
-        snprintf(root, sizeof(root), "/%s/BO3-Customs", k_driveRoots[i]);
-        SceKernelStat st{};
-        bool accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
-        
-        // On PS5, also check /mnt/usbX since ShadowMountPlus doesn't create /usbX symlinks
-        if (ps5 && strncmp(k_driveRoots[i], "usb", 3) == 0 && !accessible)
-        {
-            snprintf(root, sizeof(root), "/mnt/%s/BO3-Customs", k_driveRoots[i]);
-            accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
-        }
-        T7Log_Write("[Storage] /%s <- /mnt/%s: mount result=%d, BO3-Customs=%s",
-                    k_driveRoots[i], k_driveRoots[i], mountResults[i], accessible ? "accessible" : "not found");
-    }
+   T7Log_Write("[Build] BO3-Customs-v4.00.1-dev.21-DEBUG");
+   if (ps5)
+   {
+       T7Log_Write("[PS5] USB mount requires kernel-side nullfs (run ShadowMountPlus or PS5-Suite payload first)");
+       T7Log_Write("[PS5] Skipping mount syscalls; checking /usbX and /mnt/usbX accessibility...");
+   }
+   for (size_t i = 0; i < kDriveCount; ++i)
+   {
+       char root[96];
+       snprintf(root, sizeof(root), "/%s/BO3-Customs", k_driveRoots[i]);
+       SceKernelStat st{};
+       bool accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
+       
+       // On PS5, also check /mnt/usbX since ShadowMountPlus doesn't create /usbX symlinks
+       if (ps5 && strncmp(k_driveRoots[i], "usb", 3) == 0 && !accessible)
+       {
+           snprintf(root, sizeof(root), "/mnt/%s/BO3-Customs", k_driveRoots[i]);
+           accessible = sceKernelStat(root, &st) == 0 && SCE_KERNEL_S_ISDIR(st.st_mode);
+       }
+       T7Log_Write("[Storage] /%s <- /mnt/%s: mount result=%d, BO3-Customs=%s",
+                   k_driveRoots[i], k_driveRoots[i], mountResults[i], accessible ? "accessible" : "not found");
+   }
 #endif
     T7Maps_Install(base);
     T7MapImages_Install(base);
