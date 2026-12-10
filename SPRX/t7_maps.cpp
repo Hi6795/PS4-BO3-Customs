@@ -6413,6 +6413,8 @@ static void ScanAll()
     ScanSharedZones("/data/BO3-Customs");
     ScanMods("/data/BO3-Customs");
 
+    const bool ps5 = IsPs5();
+
     for (const char* const drive : k_driveRoots)
     {
         char data[64];
@@ -6420,6 +6422,15 @@ static void ScanAll()
         ScanUsermaps(data);
         ScanSharedZones(data);
         ScanMods(data);
+
+        // On PS5 with ShadowMountPlus, USB data is at /mnt/usbX not /usbX
+        if (ps5 && strncmp(drive, "usb", 3) == 0)
+        {
+            snprintf(data, sizeof(data), "/mnt/%s/BO3-Customs", drive);
+            ScanUsermaps(data);
+            ScanSharedZones(data);
+            ScanMods(data);
+        }
     }
 
     g_modsLuaDirty.store(true);
