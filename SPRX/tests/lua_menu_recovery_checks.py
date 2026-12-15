@@ -618,7 +618,7 @@ ready = nativeLua[ready_start:ready_start + 420]
 assert "g_frontendInjectionBlocked.load(std::memory_order_acquire)" in ready
 assert "return false" in ready
 
-frontend_load = native_section("void T7Lua_FrontendWillLoad()", "void T7Lua_OnUiLuaError()")
+frontend_load = native_section("void T7Lua_FrontendWillLoad()", "void T7Lua_OnUiLuaError(")
 assert "g_frontendGeneration.fetch_add(1" in frontend_load
 assert "g_frontendInjectionBlocked.store(false" in frontend_load
 
