@@ -121,6 +121,7 @@ static void T7Log_Write(const char*,...) {}
 static std::atomic<unsigned> g_retentionSleepCalls{0};
 static void sceKernelUsleep(int) { g_retentionSleepCalls.fetch_add(1); std::this_thread::yield(); }
 
+#include "lua_retention_arena.hpp"
 #include "lua_retention_gate.hpp"
 #include "t7_lua_failure.hpp"
 #include "t7_lua_ownership.hpp"
@@ -245,7 +246,10 @@ int main() {
     assert(g_retainedLuaFailures==1); // Only the deliberate closed-gate rejection so far.
 
     failAllocation=true;
-    g_retainedLuaBlocks->used=g_retainedLuaBlocks->size; // Force another slab.
+    // Exhaust the existing arena through the real allocator, keeping accounting valid.
+    const auto initialTail=g_retainedLuaBlocks->size-g_retainedLuaBlocks->used;
+    assert(initialTail && AllocateRetainedLua(initialTail));
+    assert(g_retainedLuaBlocks->used==g_retainedLuaBlocks->size);
     assert(RetainModLua("ui/fail.lua",reinterpret_cast<uint64_t>(&replacement))!=reinterpret_cast<uint64_t>(&replacement));
     assert(T7Lua_PrepareModUiUnload());
     assert(!T7Lua_PrepareModUiUnload()); // A second transition cannot share the closed gate.
@@ -265,6 +269,12 @@ int main() {
     const auto realMapped=g_retainedLuaMapped.load();
     g_retainedLuaMapped=kRetainedLuaBudget;
     const auto beforeCalls=mappingCalls.load();
+    // A mapping cap forbids new mappings, not reuse of already mapped space.
+    assert(AllocateRetainedLua(16));
+    assert(mappingCalls==beforeCalls);
+    const auto remainingTail=g_retainedLuaBlocks->size-g_retainedLuaBlocks->used;
+    assert(remainingTail && AllocateRetainedLua(remainingTail));
+    assert(g_retainedLuaBlocks->used==g_retainedLuaBlocks->size);
     assert(RetainModLua("ui/mapped-budget.lua",reinterpret_cast<uint64_t>(&replacement))!=reinterpret_cast<uint64_t>(&replacement));
     assert(mappingCalls==beforeCalls); // Refuse before making an over-budget map.
     g_retainedLuaMapped=realMapped;
@@ -291,6 +301,25 @@ int main() {
     const bool otherWorkerStillOwnsLock = g_retainedLuaLock.test_and_set(std::memory_order_acquire);
     assert(otherWorkerStillOwnsLock);
     g_retainedLuaLock.clear(std::memory_order_release);
+
+    // Force two new blocks, leave a 64-byte tail only in the older one, and
+    // prove the actual allocator reuses it without another kernel mapping.
+    assert(AllocateRetainedLua(16));
+    auto* older=g_retainedLuaBlocks;
+    const auto tail=older->size-older->used;
+    assert(tail>64 && AllocateRetainedLua(tail-64));
+    const auto olderUsed=older->used;
+    assert(AllocateRetainedLua(128));
+    auto* newest=g_retainedLuaBlocks;
+    assert(newest!=older && newest->next==older);
+    const auto newestTail=newest->size-newest->used;
+    assert(newestTail && AllocateRetainedLua(newestTail));
+    const auto mapsBeforeReuse=mappingCalls.load();
+    const auto mappedBeforeReuse=g_retainedLuaMapped.load();
+    assert(AllocateRetainedLua(64)==reinterpret_cast<char*>(older)+olderUsed);
+    assert(older->used==older->size && newest->used==newest->size);
+    assert(mappingCalls==mapsBeforeReuse && g_retainedLuaMapped==mappedBeforeReuse);
+    assert(g_retainedLuaReusableBytes.load()==0);
 
     g_retainedLua=nullptr;
     while(g_retainedLuaBlocks) {
