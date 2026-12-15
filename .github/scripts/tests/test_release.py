@@ -270,6 +270,31 @@ class PublishTransactionTests(unittest.TestCase):
             self.publish([self.ready])
         self.assertEqual(self.api.mutations, [])
 
+    def test_missing_or_expired_artifacts_wait_without_release_or_download(self):
+        porter = {"name": f"bo3-porter-{SHA}-2", "expired": False, "archive_download_url": "porter"}
+        sprx = {"name": f"bo3-sprx-{SHA}-2", "expired": False, "archive_download_url": "sprx"}
+        original_items = self.api.items
+        def unexpected_download(*args):
+            self.fail("Artifact preflight must finish before downloads")
+        self.api.download = unexpected_download
+        for artifacts in ([], [sprx], [porter, dict(sprx, expired=True)]):
+            with self.subTest(artifacts=artifacts):
+                self.api.items = lambda path, key=None: iter(artifacts) if path.endswith("/artifacts") else original_items(path, key)
+                FixedEvidencePublisher(self.api, self.policy, [self.ready]).publish(self.root)
+                self.assertEqual(self.api.mutations, [])
+                self.assertEqual(self.api.uploads, [])
+                self.assertFalse((self.root / "release").exists())
+
+    def test_duplicate_live_artifact_still_blocks_release(self):
+        porter = {"name": f"bo3-porter-{SHA}-2", "expired": False, "archive_download_url": "porter"}
+        sprx = {"name": f"bo3-sprx-{SHA}-2", "expired": False, "archive_download_url": "sprx"}
+        original_items = self.api.items
+        self.api.items = lambda path, key=None: iter([porter, porter, sprx]) if path.endswith("/artifacts") else original_items(path, key)
+        with self.assertRaisesRegex(ValueError, "ambiguous artifact"):
+            self.publish([self.ready])
+        self.assertEqual(self.api.mutations, [])
+        self.assertEqual(self.api.uploads, [])
+
     def test_existing_published_candidate_is_never_overwritten(self):
         self.api.releases = [{"tag_name": "nexus-ci-" + SHA[:12], "draft": False, "html_url": "https://github.com/test/existing"}]
         self.publish([self.ready])
