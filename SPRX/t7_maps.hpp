@@ -62,6 +62,10 @@ int T7Maps_ModCount();
 
 bool T7Maps_UsingMods();
 
+bool T7Maps_NeedsLuaRetention(const char* name);
+
+bool T7Maps_UiTransitionBusy();
+
 bool T7Maps_HasMap(const char* name);
 
 int T7Maps_MapNames(char (*names)[kT7ShareName], int capacity);
@@ -71,6 +75,8 @@ bool T7Maps_EngineHasMap(const char* name);
 bool T7Maps_HasMod(const char* name);
 
 void T7Maps_SetSessionMods(const char (*names)[kT7ShareName], int count);
+
+bool T7Maps_SessionModsReady();
 
 bool T7Maps_ShareMap(const char* map, char* root, size_t size);
 

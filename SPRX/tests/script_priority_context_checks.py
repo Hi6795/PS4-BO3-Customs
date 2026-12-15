@@ -11,6 +11,14 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Reading a slot during worker teardown must confirm ownership after reading
+# the context, so a newly claimed worker is not misattributed.
+context = (ROOT / "mod_load_context.hpp").read_text()
+current = context[context.index("uintptr_t Current("):]
+assert current.count("slot.owner.load(std::memory_order_acquire) == thread") >= 2
+assert current.index("const uintptr_t value = slot.value.load") < current.rindex("slot.owner.load(std::memory_order_acquire) == thread")
+
+
 
 def function(source, name):
     start = source.index("static uint64_t " + name + "(")
@@ -51,6 +59,7 @@ static uintptr_t g_base = 0;
 static bool g_buildMatched = false;
 static int g_stackCount = 0;
 static std::atomic<bool> g_usermapLevel{true};
+static void NoteLevelLua(uint64_t) {} // Ownership recording is exercised by its dedicated regression.
 static void GrowPool(int) {}
 static void T7Log_PoolOut(int) {}
 static void RenameStackAsset(uint64_t) {}

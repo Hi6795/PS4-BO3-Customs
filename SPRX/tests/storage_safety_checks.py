@@ -37,6 +37,13 @@ filesystem = r'''
 #include <string>
 #include <thread>
 #include <vector>
+#include <pthread.h>
+using ScePthread = pthread_t;
+[[maybe_unused]] static int scePthreadCreate(ScePthread* thread, void*, void* (*entry)(void*), void* arg, const char*) {
+    return pthread_create(thread, nullptr, entry, arg);
+}
+[[maybe_unused]] static int scePthreadDetach(ScePthread thread) { return pthread_detach(thread); }
+bool T7Config_Save(const char* section, bool (*owns)(const char*), const char* lines);
 constexpr int SCE_KERNEL_O_RDONLY=0, SCE_KERNEL_O_WRONLY=1, SCE_KERNEL_O_CREAT=512;
 constexpr int SCE_KERNEL_O_TRUNC=1024, SCE_KERNEL_O_APPEND=8;
 static std::map<std::string, std::string> files;
@@ -259,7 +266,7 @@ static int sceKernelUnlink(const char* path) {
     return -1; // Recovery must work even on a read-only or failing disk.
 }
 static void T7Log_Write(const char*, ...) {}
-static void ScanAll() { assert(g_chosenCount==0); ++scans; }
+static bool ScanAllInitial() { assert(g_chosenCount==0); ++scans; return true; }
 static void InstallHooks(uintptr_t base) {
     assert(base==g_base && g_chosenCount==0); ++hooks;
 }
