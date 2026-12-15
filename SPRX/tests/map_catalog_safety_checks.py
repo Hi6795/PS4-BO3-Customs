@@ -9,6 +9,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "t7_maps.cpp").read_text()
 
+# Check the real declaration boundary rather than just the extracted tokens.
+status_marker = "enum class FolderScanStatus"
+status_position = SOURCE.index(status_marker)
+status_line_start = SOURCE.rfind("\n", 0, status_position) + 1
+assert "//" not in SOURCE[status_line_start:status_position], (
+    "FolderScanStatus declaration is commented out by a literal escaped newline"
+)
+
 
 def extract_function(source, signature):
     start = source.index(signature)
