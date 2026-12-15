@@ -877,9 +877,16 @@ static void AddFile(const char* rel, const char* folder, int package)
         return;
     }
 
+    if (strlen(rel) >= sizeof(g_files[0].rel))
+        return;
+    char path[sizeof(g_files[0].path)];
+    const int length = snprintf(path, sizeof(path), "%s/%s", folder, rel);
+    if (length < 0 || (size_t)length >= sizeof(path))
+        return;
+
     File& file = g_files[g_fileCount++];
-    snprintf(file.rel, sizeof(file.rel), "%s", rel);
-    snprintf(file.path, sizeof(file.path), "%s/%s", folder, rel);
+    memcpy(file.rel, rel, strlen(rel) + 1);
+    memcpy(file.path, path, (size_t)length + 1);
     file.package = package;
 }
 
