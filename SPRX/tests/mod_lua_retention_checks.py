@@ -121,6 +121,7 @@ static void T7Log_Write(const char*,...) {}
 static std::atomic<unsigned> g_retentionSleepCalls{0};
 static void sceKernelUsleep(int) { g_retentionSleepCalls.fetch_add(1); std::this_thread::yield(); }
 
+#include "lua_retention_arena.hpp"
 #include "lua_retention_gate.hpp"
 #include "t7_lua_failure.hpp"
 #include "t7_lua_ownership.hpp"
@@ -297,6 +298,29 @@ int main() {
         auto block=g_retainedLuaBlocks; auto next=block->next;
         const auto size=block->size; assert(munmap(block,size)==0); g_retainedLuaBlocks=next;
     }
+    // Start an isolated arena after the earlier test has released every block.
+    g_retainedLuaMapped.store(0);
+    g_retainedLuaReusableBytes.store(0);
+    const auto mapsBeforeReuse=mappingCalls.load();
+    assert(AllocateRetainedLua(128u*1024u));
+    auto* older=g_retainedLuaBlocks;
+    assert(AllocateRetainedLua(160u*1024u));
+    auto* newest=g_retainedLuaBlocks;
+    assert(newest!=older && newest->next==older);
+    assert(mappingCalls==mapsBeforeReuse+2);
+    const auto oldUsed=older->used;
+    const auto newUsed=newest->used;
+    const auto mappedBeforeReuse=g_retainedLuaMapped.load();
+    failAllocation=true; // Reuse must work even when the kernel refuses new mappings.
+    assert(AllocateRetainedLua(100u*1024u)==reinterpret_cast<char*>(older)+oldUsed);
+    assert(older->used==oldUsed+100u*1024u && newest->used==newUsed);
+    assert(mappingCalls==mapsBeforeReuse+2 && g_retainedLuaMapped==mappedBeforeReuse);
+    failAllocation=false;
+    while(g_retainedLuaBlocks) {
+        auto* block=g_retainedLuaBlocks; auto* next=block->next;
+        const auto size=block->size; assert(munmap(block,size)==0); g_retainedLuaBlocks=next;
+    }
+    std::puts("PASS: production allocator reuses an older tail without a kernel mapping");
     std::puts("PASS: dedicated arena without libc allocations, mapped-byte budget, hook pass-through, source unmap, dedup/version/concurrency and failed chunks rejected without blocking unload");
 }
 '''
