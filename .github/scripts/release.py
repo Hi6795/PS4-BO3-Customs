@@ -163,17 +163,28 @@ class Publisher:
         if any(outcomes.get(name) != "success" for name in ("host", "porter", "sprx", "complete")):
             raise ValueError("The exact candidate is missing a successful required build job")
         artifacts = list(self.api.items(self.base + f"/actions/runs/{run['id']}/artifacts", "artifacts"))
+        selected = {}
+        missing = []
+        for component in ("porter", "sprx"):
+            name = f"bo3-{component}-{sha}-{run['run_attempt']}"
+            matching = [a for a in artifacts if a["name"] == name and not a["expired"]]
+            if len(matching) > 1:
+                raise ValueError("Missing, expired or ambiguous artifact: " + name)
+            if not matching:
+                missing.append(name)
+            else:
+                selected[component] = matching[0]
+        if missing:
+            print("::warning::Release waiting: missing or expired artifacts: " + ", ".join(missing) +
+                  f". Rebuild the exact candidate (run {run['id']}); no release published.")
+            return
         directory = Path(directory)
         output = directory / "release"
         output.mkdir()
         manifests = []
         for component in ("porter", "sprx"):
-            name = f"bo3-{component}-{sha}-{run['run_attempt']}"
-            matching = [a for a in artifacts if a["name"] == name and not a["expired"]]
-            if len(matching) != 1:
-                raise ValueError("Missing, expired or ambiguous artifact: " + name)
             archive = directory / (component + ".zip")
-            self.api.download(matching[0]["archive_download_url"], archive, 600 * 1024 * 1024)
+            self.api.download(selected[component]["archive_download_url"], archive, 600 * 1024 * 1024)
             target = directory / component
             manifest = unpack_component(archive, target, component, sha, run["id"], run["run_attempt"])
             manifests.append(manifest)
