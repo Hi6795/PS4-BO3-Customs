@@ -51,3 +51,47 @@ with tempfile.TemporaryDirectory() as directory:
     cpp.write_text(code, encoding="utf-8")
     subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
+
+
+# Exercise actual package path lookup with a mocked filesystem boundary.
+start = text.index("static bool FindPackageFile(")
+end = text.index("\nstatic void ScanUsermaps(", start)
+lookup = text[start:end]
+fixture = r'''
+#include <cstdio>
+#include <cstring>
+#include <cassert>
+struct Package {char folder[224]; char alternate[224];};
+struct SceKernelStat {};
+static const char* valid;
+static int calls;
+static int sceKernelStat(const char* path, SceKernelStat*) {
+    ++calls;
+    return std::strcmp(path, valid) == 0 ? 0 : -1;
+}
+''' + lookup + r'''
+int main() {
+    Package pkg{"/longfolder", "/ok"}; char out[10];
+    valid="/longfold";
+    assert(!FindPackageFile(pkg,"x.ff",out,sizeof(out)));
+    assert(out[0]==0 && calls==1);
+    calls=0; valid="/ok/x.ff";
+    assert(FindPackageFile(pkg,"x.ff",out,sizeof(out)));
+    assert(strcmp(out,valid)==0 && calls==1);
+    calls=0; Package shortpkg{"/a","/b"}; valid="/a/x.ff";
+    assert(FindPackageFile(shortpkg,"x.ff",out,sizeof(out)) && calls==1);
+    calls=0; valid="/b/x.ff";
+    assert(FindPackageFile(shortpkg,"x.ff",out,sizeof(out)) && calls==2);
+    calls=0;
+    assert(!FindPackageFile(shortpkg,"x.ff",nullptr,0) && calls==0);
+    std::puts("PASS: truncated lookup, primary and alternate paths, empty output");
+}
+'''
+with tempfile.TemporaryDirectory() as directory:
+    cpp = Path(directory) / "lookup.cpp"
+    exe = Path(directory) / "lookup"
+    cpp.write_text(fixture, encoding="utf-8")
+    subprocess.run(["g++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    str(cpp), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
