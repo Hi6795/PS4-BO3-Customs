@@ -1,3 +1,4 @@
+#include "t7_lua_ownership.hpp"
 #include "headers.hpp"
 #include "t7_lua_files.hpp"
 #include "diagnostic_ring.hpp"
@@ -90,19 +91,22 @@ constexpr uintptr_t kStreamDone     = 0x8FD66BE;
 constexpr uintptr_t kStreamPending  = 0xD32AB84;
 constexpr uintptr_t kStreamOverride = 0xD3EA37C;
 constexpr int32_t   kVarInteger     = 7;
+constexpr int32_t   kImageAsset     = 9;
+constexpr uint32_t  kImageEntrySize = 304;
+constexpr uint32_t  kImagePoolLimit = 45979;
 constexpr uint64_t  kTextureWaitUs  = 180000000;
-#ifdef _DEBUG
-constexpr uintptr_t kStreamLevelLoad = 0x8FD66BD;
-constexpr uintptr_t kImagePool       = 0x45863A0;
-constexpr uint64_t  kImagePoolSize   = 45979;
 constexpr uintptr_t kPartsRequired   = 0x8F17580;
-constexpr uintptr_t kPartsWanted     = 0x8F22980;
 constexpr uintptr_t kPartsInMemory   = 0x8F0C180;
 constexpr int       kPartWords       = 5748;
 constexpr uintptr_t kMeshRequired    = 0x8F44580;
-constexpr uintptr_t kMeshWanted      = 0x8F50580;
 constexpr uintptr_t kMeshInMemory    = 0x8F46580;
 constexpr int       kMeshWords       = 1024;
+#ifdef _DEBUG
+constexpr uintptr_t kStreamLevelLoad = 0x8FD66BD;
+constexpr uintptr_t kImagePool       = 0x45863A0;
+constexpr uint64_t  kImagePoolSize   = kImagePoolLimit;
+constexpr uintptr_t kPartsWanted     = 0x8F22980;
+constexpr uintptr_t kMeshWanted      = 0x8F50580;
 constexpr uintptr_t kSoundLoaded     = 0xD4B147C;
 constexpr uintptr_t kSoundSlots      = 0xD48BE60;
 constexpr uintptr_t kSoundSlotSize   = 4720;
@@ -270,6 +274,9 @@ using Hook_t = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
 static uintptr_t g_base = 0;
 static Package   g_packages[kMaxPackages];
 static int       g_packageCount = 0;
+static bool      g_scanFailed = false;
+static bool      g_scanCandidateActive = false;
+static char      g_scanFailure[224] = {};
 static File      g_files[kMaxFiles];
 static int       g_fileCount = 0;
 static Movie     g_movies[64];
@@ -309,7 +316,7 @@ static char                    g_loaded[kMaxStack][kNameMax];
 static int                     g_loadedCount = 0;
 static char                    g_sessionMods[kMaxStack][kNameMax];
 static int                     g_sessionModCount = -1;
-static std::atomic<uintptr_t>  g_loadingZone{0};
+static ModLoadContexts<>      g_zoneLoadContexts;
 static std::atomic<uint64_t>   g_plainZoneThread{0};
 static std::atomic<bool>       g_applyWanted{false};
 static std::atomic<bool>       g_prefetchWanted{false};
@@ -322,6 +329,11 @@ static int                     g_unshownCount = 0;
 static bool                    g_frontendReloadReady = false;
 static bool                    g_quietReload = false;
 static bool                    g_reloadCheck = false;
+static std::atomic<bool>        g_frontendApplyPending{false};
+static std::atomic<bool>        g_frontendApplying{false};
+static std::atomic<bool>        g_frontendApplyLoading{false};
+static std::atomic<uint64_t>    g_frontendApplySince{0};
+static std::atomic<uint32_t>    g_modFilesRevision{1};
 static uint64_t                g_reloadSince = 0;
 static int                     g_waitFrom = 0;
 static char                    g_uiMods[kMaxMods][kNameMax];
@@ -332,10 +344,10 @@ constexpr int                  kMaxModUiFiles = 1024;
 static char                    g_modUiFiles[kMaxModUiFiles][96];
 static char                    g_modUiOwners[kMaxModUiFiles][kNameMax];
 static int                     g_modUiFileCount = 0;
+static T7LuaOwnership::Index    g_modLuaOwnership;
 static char                    g_modNotice[224];
 static char                    g_waitZones[64][kNameMax];
 static int                     g_waitZoneCount = 0;
-static std::atomic<uint64_t>   g_loadingThread{0};
 static char                    g_xpakNames[kXpakNames][kNameMax + 8];
 static std::atomic<uint32_t>   g_xpakNameAt{0};
 static std::atomic<bool> g_modsLuaDirty{true};
@@ -428,6 +440,7 @@ static std::atomic<bool>     g_usermapLevel{false};
 static char                  g_usermapName[kNameMax] = {};
 static std::atomic<uint64_t> g_textureWaitStart{0};
 static std::atomic<bool>     g_texturesForced{false};
+static std::atomic<uint64_t> g_textureProbeAt{0};
 static std::atomic<uint64_t> g_gateLogged{0};
 static std::atomic<uint32_t> g_gateLogs{0};
 #ifdef _DEBUG
@@ -629,7 +642,7 @@ struct PoolGrowth
     uint32_t    size;
     uint32_t    limit;
     uint32_t    grown;
-    bool        capped;
+    std::atomic<bool> capped{false};
 };
 
 static PoolGrowth g_poolGrowth[] =
@@ -641,11 +654,10 @@ static PoolGrowth g_poolGrowth[] =
     { 6, "material", 664, 19712, 0 },
     { 7, "computeshaderset", 24, 256, 0 },
     { 8, "techset", 112, 1024, 0 },
+    { kImageAsset, "image", kImageEntrySize, kImagePoolLimit, 0 },
     { 10, "sound", 139440, 32, 0 },
     { 11, "sound_patch", 24, 16, 0 },
     { 12, "col_map", 720, 2, 0 },
-    { 13, "com_map", 136, 2, 0 },
-    { 14, "game_map", 80, 2, 0 },
     { 15, "map_ents", 72, 2, 0 },
     { 17, "lightdef", 40, 32, 0 },
     { 18, "lensflaredef", 536, 64, 0 },
@@ -663,7 +675,6 @@ static PoolGrowth g_poolGrowth[] =
     { 34, "customizationtable", 40, 8, 0 },
     { 35, "customizationtable_feimages", 24, 8, 0 },
     { 36, "customizationtablecolor", 48, 1024, 0 },
-    { 37, "snddriverglobals", 120, 1, 0 },
     { 38, "fx", 144, 1875, 0 },
     { 39, "tagfx", 24, 64, 0 },
     { 41, "impactsfxtable", 24, 256, 0 },
@@ -696,8 +707,6 @@ static PoolGrowth g_poolGrowth[] =
     { 69, "scriptbundle", 48, 1024, 0 },
     { 70, "scriptbundlelist", 32, 64, 0 },
     { 71, "rumble", 64, 256, 0 },
-    { 72, "bulletpenetration", 488, 1, 0 },
-    { 73, "locdmgtable", 96, 1, 0 },
     { 74, "aimtable", 816, 12, 0 },
     { 75, "animselectortable", 24, 64, 0 },
     { 76, "animmappingtable", 24, 64, 0 },
@@ -727,6 +736,9 @@ static PoolGrowth g_poolGrowth[] =
     { 102, "streamerhint", 40, 50, 0 },
 };
 
+// Deliberately not grown: COM/Game World pools use fixed engine-global references.
+// The one-entry sound-driver, bullet-penetration and location-damage tables
+// remain fixed until their native allocation contracts are proven safe to extend.
 constexpr uint32_t kPoolStepMin  = 8;
 constexpr uint32_t kPoolStepMax  = 4096;
 constexpr uint32_t kPoolExtraMin = 64;
@@ -804,68 +816,183 @@ static bool IsZoneFile(const char* name)
            EndsWith(name, ".sabs");
 }
 
-static int ListFolder(const char* folder, bool folders, char names[][kListedNameMax], int capacity)
+constexpr int kKernelErrorNoEntry = (int)0x80020002u; // libkernel ENOENT
+enum class FolderScanStatus : uint8_t
+{
+    Ok,
+    Missing,
+    OpenFailed,
+    ReadFailed,
+    StatFailed,
+    MalformedRecord,
+    NameTooLong,
+    CapacityExceeded,
+    CloseFailed
+};
+
+struct FolderScanResult
+{
+    FolderScanStatus status;
+    int count;
+    int error;
+
+    bool Complete() const
+    {
+        return status == FolderScanStatus::Ok || status == FolderScanStatus::Missing;
+    }
+};
+static const char* FolderScanStatusName(FolderScanStatus s)
+{
+    switch(s) {
+    case FolderScanStatus::Ok:return "ok"; case FolderScanStatus::Missing:return "missing";
+    case FolderScanStatus::OpenFailed:return "open-failed"; case FolderScanStatus::ReadFailed:return "read-failed";
+    case FolderScanStatus::StatFailed:return "stat-failed";
+    case FolderScanStatus::MalformedRecord:return "malformed-record"; case FolderScanStatus::NameTooLong:return "name-too-long";
+    case FolderScanStatus::CapacityExceeded:return "capacity-exceeded"; case FolderScanStatus::CloseFailed:return "close-failed";
+    } return "unknown";
+}
+static void MarkScanFailure(const char* path, FolderScanStatus status, int error)
+{
+    if (g_scanFailed)
+        return;
+
+    g_scanFailed = true;
+    snprintf(g_scanFailure, sizeof(g_scanFailure), "%s: %s (0x%08X)",
+             path ? path : "catalog", FolderScanStatusName(status), (unsigned)error);
+    T7Log_Write("[Maps] catalog scan aborted: %s", g_scanFailure);
+}
+
+static bool AcceptFolderResult(const char* path, const FolderScanResult& result)
+{
+    if (result.Complete())
+        return true;
+
+    MarkScanFailure(path, result.status, result.error);
+    return false;
+}
+static FolderScanResult ListFolder(const char* folder, bool folders, char names[][kListedNameMax],
+                                   int capacity, bool optional)
 {
     const int fd = sceKernelOpen(folder, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
-
     if (fd < 0)
-        return 0;
+    {
+        const FolderScanStatus status = optional && fd == kKernelErrorNoEntry
+                                            ? FolderScanStatus::Missing
+                                            : FolderScanStatus::OpenFailed;
+        return { status, 0, fd };
+    }
 
-    // ScanAll can be invoked by refresh paths while another scan is active.
-    // Serialize access to the shared 64 KiB getdents buffer.
+    // All callers share this getdents buffer. Keep it serialized even if a
+    // future caller reaches the scanner outside the normal refresh path.
     static std::atomic_flag directoryBufferLock = ATOMIC_FLAG_INIT;
     while (directoryBufferLock.test_and_set(std::memory_order_acquire))
         sceKernelUsleep(50);
+
     struct UnlockDirectoryBuffer
     {
         std::atomic_flag& flag;
         ~UnlockDirectoryBuffer() { flag.clear(std::memory_order_release); }
-    } unlock{directoryBufferLock};
-    static char buffer[0x10000];
+    } unlock{ directoryBufferLock };
+
+    alignas(SceKernelDirent) static char buffer[0x10000];
     int count = 0;
+    int error = 0;
+    FolderScanStatus status = capacity > 0 ? FolderScanStatus::Ok : FolderScanStatus::CapacityExceeded;
 
-    for (;;)
+    while (status == FolderScanStatus::Ok)
     {
-        const int n = sceKernelGetdents(fd, buffer, sizeof(buffer));
-
-        if (n <= 0)
+        const int bytesRead = sceKernelGetdents(fd, buffer, sizeof(buffer));
+        if (bytesRead == 0)
             break;
-
-        for (int at = 0; at + 8 <= n;)
+        if (bytesRead < 0)
         {
+            status = FolderScanStatus::ReadFailed;
+            error = bytesRead;
+            break;
+        }
+        if ((size_t)bytesRead > sizeof(buffer))
+        {
+            status = FolderScanStatus::MalformedRecord;
+            break;
+        }
+
+        for (int at = 0; at < bytesRead;)
+        {
+            const size_t minimumHeader = offsetof(SceKernelDirent, d_reclen) + sizeof(((SceKernelDirent*)0)->d_reclen);
+            if ((size_t)(bytesRead - at) < minimumHeader)
+            {
+                status = FolderScanStatus::MalformedRecord;
+                break;
+            }
+
             const SceKernelDirent* const entry = (const SceKernelDirent*)(buffer + at);
-
-            // A damaged or truncated directory record must not advance past
-            // the getdents buffer and cause an out-of-bounds name read.
-            if (entry->d_reclen < 8 || entry->d_reclen > n - at)
-                break;
-
             const size_t header = (size_t)((const char*)entry->d_name - (const char*)entry);
-            if (header >= entry->d_reclen)
+            if (entry->d_reclen < header + 1 || entry->d_reclen > bytesRead - at)
+            {
+                status = FolderScanStatus::MalformedRecord;
                 break;
+            }
+
             const size_t available = entry->d_reclen - header;
             const char* const terminator = (const char*)memchr(entry->d_name, 0, available);
             if (!terminator)
+            {
+                status = FolderScanStatus::MalformedRecord;
                 break;
+            }
+
             const size_t nameLength = (size_t)(terminator - entry->d_name);
             at += entry->d_reclen;
-
             if (entry->d_fileno == 0 || !nameLength || entry->d_name[0] == '.')
                 continue;
 
-            if ((entry->d_type == SCE_KERNEL_DT_DIR) != folders || nameLength >= kListedNameMax)
-                continue;
-
-            if (count < capacity)
+            bool isDirectory = entry->d_type == SCE_KERNEL_DT_DIR;
+            if (entry->d_type == 0) // DT_UNKNOWN must be classified, not dropped.
             {
-                memcpy(names[count], entry->d_name, nameLength);
-                names[count++][nameLength] = 0;
+                char child[512];
+                const int pathLength = snprintf(child, sizeof(child), "%s/%s", folder, entry->d_name);
+                if (pathLength < 0 || (size_t)pathLength >= sizeof(child))
+                {
+                    status = FolderScanStatus::NameTooLong;
+                    break;
+                }
+
+                SceKernelStat stat{};
+                const int statResult = sceKernelStat(child, &stat);
+                if (statResult < 0)
+                {
+                    status = FolderScanStatus::StatFailed;
+                    error = statResult;
+                    break;
+                }
+                isDirectory = (stat.st_mode & 0170000) == 0040000;
             }
+
+            if (isDirectory != folders)
+                continue;
+            if (nameLength >= kListedNameMax)
+            {
+                status = FolderScanStatus::NameTooLong;
+                break;
+            }
+            if (count >= capacity)
+            {
+                status = FolderScanStatus::CapacityExceeded;
+                break;
+            }
+
+            memcpy(names[count], entry->d_name, nameLength);
+            names[count++][nameLength] = 0;
         }
     }
 
-    sceKernelClose(fd);
-    return count;
+    const int closeResult = sceKernelClose(fd);
+    if (status == FolderScanStatus::Ok && closeResult < 0)
+    {
+        status = FolderScanStatus::CloseFailed;
+        error = closeResult;
+    }
+    return { status, count, error };
 }
 
 static void AddFile(const char* rel, const char* folder, int package)
@@ -873,22 +1000,27 @@ static void AddFile(const char* rel, const char* folder, int package)
     for (int i = 0; i < g_fileCount; ++i)
     {
         if (strcmp(g_files[i].rel, rel) == 0)
-        {
             return;
-        }
     }
 
     if (g_fileCount >= kMaxFiles)
+    {
+        MarkScanFailure("map file catalog", FolderScanStatus::CapacityExceeded, 0);
         return;
-
-    // The registry must never contain silently truncated paths: loading a
-    // different or nonexistent fastfile can leave the DB loader waiting.
+    }
     if (strlen(rel) >= sizeof(g_files[0].rel))
+    {
+        MarkScanFailure(rel, FolderScanStatus::NameTooLong, 0);
         return;
+    }
+
     char path[sizeof(g_files[0].path)];
     const int length = snprintf(path, sizeof(path), "%s/%s", folder, rel);
     if (length < 0 || (size_t)length >= sizeof(path))
+    {
+        MarkScanFailure(folder, FolderScanStatus::NameTooLong, length);
         return;
+    }
 
     File& file = g_files[g_fileCount++];
     snprintf(file.rel, sizeof(file.rel), "%s", rel);
@@ -896,53 +1028,96 @@ static void AddFile(const char* rel, const char* folder, int package)
     file.package = package;
 }
 
-static void ScanPackage(const char* folder, int package)
+static bool ScanPackage(const char* folder, int package, bool optional)
 {
     const char* const name = g_packages[package].name;
     static char files[kMaxListed][kListedNameMax];
     static char languages[16][kListedNameMax];
 
-    const int fileCount = ListFolder(folder, false, files, kMaxListed);
+    FolderScanResult listing = ListFolder(folder, false, files, kMaxListed, optional);
+    if (!AcceptFolderResult(folder, listing))
+        return false;
+    if (listing.status == FolderScanStatus::Missing)
+        return true;
 
-    for (int i = 0; i < fileCount; ++i)
+    for (int i = 0; i < listing.count; ++i)
     {
         if (IsZoneFile(files[i]) && strstr(files[i], name))
             AddFile(files[i], folder, package);
+        if (g_scanFailed)
+            return false;
     }
 
     char sounds[224];
-    snprintf(sounds, sizeof(sounds), "%s/snd", folder);
+    const int soundLength = snprintf(sounds, sizeof(sounds), "%s/snd", folder);
+    if (soundLength < 0 || (size_t)soundLength >= sizeof(sounds))
+    {
+        MarkScanFailure(folder, FolderScanStatus::NameTooLong, soundLength);
+        return false;
+    }
 
-    const int languageCount = ListFolder(sounds, true, languages, 16);
+    FolderScanResult languageListing = ListFolder(sounds, true, languages, 16, true);
+    if (!AcceptFolderResult(sounds, languageListing))
+        return false;
+    if (languageListing.status == FolderScanStatus::Missing)
+        return true;
 
-    for (int l = 0; l < languageCount; ++l)
+    for (int languageIndex = 0; languageIndex < languageListing.count; ++languageIndex)
     {
         char language[224];
-        snprintf(language, sizeof(language), "%s/%s", sounds, languages[l]);
-
-        const int bankCount = ListFolder(language, false, files, kMaxListed);
-
-        for (int i = 0; i < bankCount; ++i)
+        const int languageLength = snprintf(language, sizeof(language), "%s/%s",
+                                            sounds, languages[languageIndex]);
+        if (languageLength < 0 || (size_t)languageLength >= sizeof(language))
         {
-            if (IsZoneFile(files[i]) && strstr(files[i], name))
+            MarkScanFailure(sounds, FolderScanStatus::NameTooLong, languageLength);
+            return false;
+        }
+
+        FolderScanResult bankListing = ListFolder(language, false, files, kMaxListed, false);
+        if (!AcceptFolderResult(language, bankListing))
+            return false;
+
+        for (int i = 0; i < bankListing.count; ++i)
+        {
+            if (!IsZoneFile(files[i]) || !strstr(files[i], name))
+                continue;
+
+            char rel[128];
+            const int relLength = snprintf(rel, sizeof(rel), "snd/%s/%s",
+                                           languages[languageIndex], files[i]);
+            if (relLength < 0 || (size_t)relLength >= sizeof(rel))
             {
-                char rel[128];
-                snprintf(rel, sizeof(rel), "snd/%s/%s", languages[l], files[i]);
-                AddFile(rel, folder, package);
+                MarkScanFailure(language, FolderScanStatus::NameTooLong, relLength);
+                return false;
             }
+
+            AddFile(rel, folder, package);
+            if (g_scanFailed)
+                return false;
         }
     }
+    return true;
 }
 
 static int AddPackage(const char* name, bool map, const char* folder, const char* alternate)
 {
-    if (g_packageCount >= kMaxPackages)
-        return -1;
-
     for (int i = 0; i < g_packageCount; ++i)
     {
         if (EqualsNoCase(name, g_packages[i].name))
             return -1;
+    }
+
+    if (g_packageCount >= kMaxPackages)
+    {
+        MarkScanFailure("package catalog", FolderScanStatus::CapacityExceeded, 0);
+        return -1;
+    }
+    if (strlen(name) >= sizeof(g_packages[0].name) ||
+        strlen(folder) >= sizeof(g_packages[0].folder) ||
+        strlen(alternate) >= sizeof(g_packages[0].alternate))
+    {
+        MarkScanFailure(name, FolderScanStatus::NameTooLong, 0);
+        return -1;
     }
 
     Package& package = g_packages[g_packageCount];
@@ -969,53 +1144,91 @@ static bool FindPackageFile(const Package& package, const char* rel, char* out, 
     return second > 0 && (size_t)second < size && sceKernelStat(out, &st) == 0 && ((st.st_mode & 0170000) == 0100000);
 }
 
-static void ScanUsermaps(const char* data)
+static bool ScanUsermaps(const char* data)
 {
     char root[224];
-    snprintf(root, sizeof(root), "%s/usermaps", data);
+    const int rootLength = snprintf(root, sizeof(root), "%s/usermaps", data);
+    if (rootLength < 0 || (size_t)rootLength >= sizeof(root))
+    {
+        MarkScanFailure(data, FolderScanStatus::NameTooLong, rootLength);
+        return false;
+    }
 
     static char folders[kMaxPackages][kListedNameMax];
-    const int count = ListFolder(root, true, folders, kMaxPackages);
+    FolderScanResult listing = ListFolder(root, true, folders, kMaxPackages, true);
+    if (!AcceptFolderResult(root, listing))
+        return false;
+    if (listing.status == FolderScanStatus::Missing)
+        return true;
 
-    for (int i = 0; i < count; ++i)
+    for (int i = 0; i < listing.count; ++i)
     {
-        char folder[224];
-        char zoneFolder[224];
-        char zone[256];
-        SceKernelStat st;
+        char folder[224], zoneFolder[224], zone[256];
+        SceKernelStat stat{};
+        const int folderLength = snprintf(folder, sizeof(folder), "%s/%s", root, folders[i]);
+        const int zoneFolderLength = snprintf(zoneFolder, sizeof(zoneFolder), "%s/zone", folder);
+        if (folderLength < 0 || (size_t)folderLength >= sizeof(folder) ||
+            zoneFolderLength < 0 || (size_t)zoneFolderLength >= sizeof(zoneFolder))
+        {
+            MarkScanFailure(root, FolderScanStatus::NameTooLong, 0);
+            return false;
+        }
 
-        snprintf(folder, sizeof(folder), "%s/%s", root, folders[i]);
-        snprintf(zoneFolder, sizeof(zoneFolder), "%s/zone", folder);
+        const bool validName = IsToken(folders[i]);
+        int pathLength = snprintf(zone, sizeof(zone), "%s/%s.ff", folder, folders[i]);
+        const int rootStat = pathLength > 0 && (size_t)pathLength < sizeof(zone)
+                                 ? sceKernelStat(zone, &stat) : -1;
+        if (validName && rootStat < 0 && rootStat != kKernelErrorNoEntry)
+        {
+            MarkScanFailure(zone, FolderScanStatus::StatFailed, rootStat);
+            return false;
+        }
+        const bool atRoot = validName && rootStat == 0;
 
-        const bool valid = IsToken(folders[i]);
-        snprintf(zone, sizeof(zone), "%s/%s.ff", folder, folders[i]);
-        const bool atRoot = valid && sceKernelStat(zone, &st) == 0;
-        snprintf(zone, sizeof(zone), "%s/%s.ff", zoneFolder, folders[i]);
-        const bool inZone = valid && !atRoot && sceKernelStat(zone, &st) == 0;
-
+        pathLength = snprintf(zone, sizeof(zone), "%s/%s.ff", zoneFolder, folders[i]);
+        const int nestedStat = pathLength > 0 && (size_t)pathLength < sizeof(zone)
+                                   ? sceKernelStat(zone, &stat) : -1;
+        if (validName && !atRoot && nestedStat < 0 && nestedStat != kKernelErrorNoEntry)
+        {
+            MarkScanFailure(zone, FolderScanStatus::StatFailed, nestedStat);
+            return false;
+        }
+        const bool inZone = validName && !atRoot && nestedStat == 0;
         if (!atRoot && !inZone)
             continue;
 
         const int package = atRoot ? AddPackage(folders[i], true, folder, zoneFolder)
                                    : AddPackage(folders[i], true, zoneFolder, folder);
-
+        if (g_scanFailed)
+            return false;
         if (package < 0)
             continue;
 
-        ScanPackage(g_packages[package].folder, package);
-        ScanPackage(g_packages[package].alternate, package);
+        if (!ScanPackage(g_packages[package].folder, package, false) ||
+            !ScanPackage(g_packages[package].alternate, package, true))
+            return false;
     }
+    return true;
 }
 
-static void ScanSharedZones(const char* data)
+static bool ScanSharedZones(const char* data)
 {
     char folder[224];
-    snprintf(folder, sizeof(folder), "%s/zone", data);
+    const int folderLength = snprintf(folder, sizeof(folder), "%s/zone", data);
+    if (folderLength < 0 || (size_t)folderLength >= sizeof(folder))
+    {
+        MarkScanFailure(data, FolderScanStatus::NameTooLong, folderLength);
+        return false;
+    }
 
     static char files[kMaxListed][kListedNameMax];
-    const int count = ListFolder(folder, false, files, kMaxListed);
+    FolderScanResult listing = ListFolder(folder, false, files, kMaxListed, true);
+    if (!AcceptFolderResult(folder, listing))
+        return false;
+    if (listing.status == FolderScanStatus::Missing)
+        return true;
 
-    for (int i = 0; i < count; ++i)
+    for (int i = 0; i < listing.count; ++i)
     {
         if (!EndsWith(files[i], ".ff"))
             continue;
@@ -1023,34 +1236,31 @@ static void ScanSharedZones(const char* data)
         char zone[kListedNameMax];
         snprintf(zone, sizeof(zone), "%s", files[i]);
         zone[strlen(zone) - 3] = 0;
-
         if (!IsToken(zone))
             continue;
 
         bool localized = false;
-
         if (strlen(zone) > 3 && zone[2] == '_')
         {
             char original[kListedNameMax];
             snprintf(original, sizeof(original), "%s.ff", zone + 3);
-
-            for (int j = 0; j < count && !localized; ++j)
+            for (int j = 0; j < listing.count && !localized; ++j)
                 localized = strcmp(files[j], original) == 0;
         }
-
         if (localized)
             continue;
 
         const int package = AddPackage(zone, false, folder, "");
-
+        if (g_scanFailed)
+            return false;
         if (package < 0)
             continue;
-
-        ScanPackage(folder, package);
-
+        if (!ScanPackage(folder, package, false))
+            return false;
         if (strcmp(zone, k_levelCommon) == 0)
             g_levelCommon = package;
     }
+    return true;
 }
 
 static const char* Relative(const char* path)
@@ -1253,40 +1463,79 @@ static void AddStackFile(StackMod& entry, const char* rel, const char* folder)
     file.package = -1;
 }
 
-static void ScanStackFolder(StackMod& entry, const char* folder)
+static void ScanStackFolder(StackMod& entry, const char* folder, bool optional)
 {
     if (!folder[0])
         return;
 
     static char files[kMaxModListed][kListedNameMax];
     static char languages[24][kListedNameMax];
+    const int originalFileCount = entry.fileCount;
 
-    const int fileCount = ListFolder(folder, false, files, kMaxModListed);
+    FolderScanResult fileListing = ListFolder(folder, false, files, kMaxModListed, optional);
+    if (!fileListing.Complete())
+    {
+        T7Log_Write("[Mods] cannot scan %s (%s, error 0x%08X)", folder,
+                    FolderScanStatusName(fileListing.status), (unsigned)fileListing.error);
+        return;
+    }
 
-    for (int i = 0; i < fileCount; ++i)
+    for (int i = 0; i < fileListing.count; ++i)
     {
         if (IsZoneFile(files[i]))
             AddStackFile(entry, files[i], folder);
     }
 
     char sounds[224];
-    snprintf(sounds, sizeof(sounds), "%s/snd", folder);
+    const int soundsLength = snprintf(sounds, sizeof(sounds), "%s/snd", folder);
+    if (soundsLength < 0 || (size_t)soundsLength >= sizeof(sounds))
+    {
+        entry.fileCount = originalFileCount;
+        T7Log_Write("[Mods] sound path is too long under %s", folder);
+        return;
+    }
 
-    const int languageCount = ListFolder(sounds, true, languages, 24);
+    FolderScanResult languageListing = ListFolder(sounds, true, languages, 24, true);
+    if (!languageListing.Complete())
+    {
+        entry.fileCount = originalFileCount;
+        T7Log_Write("[Mods] cannot scan %s (%s, error 0x%08X)", sounds,
+                    FolderScanStatusName(languageListing.status), (unsigned)languageListing.error);
+        return;
+    }
 
-    for (int l = 0; l < languageCount; ++l)
+    for (int l = 0; l < languageListing.count; ++l)
     {
         char language[224];
-        snprintf(language, sizeof(language), "%s/%s", sounds, languages[l]);
+        const int languageLength = snprintf(language, sizeof(language), "%s/%s", sounds, languages[l]);
+        if (languageLength < 0 || (size_t)languageLength >= sizeof(language))
+        {
+            entry.fileCount = originalFileCount;
+            T7Log_Write("[Mods] sound language path is too long under %s", sounds);
+            return;
+        }
 
-        const int bankCount = ListFolder(language, false, files, kMaxModListed);
+        FolderScanResult bankListing = ListFolder(language, false, files, kMaxModListed, false);
+        if (!bankListing.Complete())
+        {
+            entry.fileCount = originalFileCount;
+            T7Log_Write("[Mods] cannot scan %s (%s, error 0x%08X)", language,
+                        FolderScanStatusName(bankListing.status), (unsigned)bankListing.error);
+            return;
+        }
 
-        for (int i = 0; i < bankCount; ++i)
+        for (int i = 0; i < bankListing.count; ++i)
         {
             if (IsZoneFile(files[i]))
             {
                 char rel[128];
-                snprintf(rel, sizeof(rel), "snd/%s/%s", languages[l], files[i]);
+                const int relLength = snprintf(rel, sizeof(rel), "snd/%s/%s", languages[l], files[i]);
+                if (relLength < 0 || (size_t)relLength >= sizeof(rel))
+                {
+                    entry.fileCount = originalFileCount;
+                    T7Log_Write("[Mods] sound-bank relative path is too long under %s", language);
+                    return;
+                }
                 AddStackFile(entry, rel, folder);
             }
         }
@@ -1295,6 +1544,7 @@ static void ScanStackFolder(StackMod& entry, const char* folder)
 
 static void SetStack(const char (*names)[kNameMax], int count)
 {
+    g_modFilesRevision.fetch_add(1, std::memory_order_relaxed);
     g_stackCount = 0;
 
     for (int i = 0; i < count && g_stackCount < kMaxStack; ++i)
@@ -1316,8 +1566,8 @@ static void SetStack(const char (*names)[kNameMax], int count)
                 snprintf(entry.zones[k], sizeof(entry.zones[k]), "m%d_%s", g_stackCount + 1, k_modZones[k]);
         }
 
-        ScanStackFolder(entry, entry.mod.folder);
-        ScanStackFolder(entry, entry.mod.alternate);
+        ScanStackFolder(entry, entry.mod.folder, false);
+        ScanStackFolder(entry, entry.mod.alternate, true);
         T7Log_Write("[Mods] mod %d is %s from %s (%d files)", g_stackCount + 1, entry.mod.name, entry.mod.folder,
                     entry.fileCount);
         ++g_stackCount;
@@ -1529,13 +1779,15 @@ static uint64_t FileOpen_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
     const char* const routed = (const char*)a1;
     const bool externalRedirect = path && routed != path &&
                                   (strncmp(routed, "/ext", 4) == 0 || strncmp(routed, "/usb", 4) == 0);
-    const uint64_t openedAt = externalRedirect ? sceKernelGetProcessTime() : 0;
+    const bool timedMapOpen = diagnosticPackage[0] != 0;
+    const uint64_t openedAt = (externalRedirect || timedMapOpen) ? sceKernelGetProcessTime() : 0;
 #endif
     const uint64_t result = ((Hook_t)g_openOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
 #ifdef _DEBUG
     if (diagnosticPackage[0])
-        T7Log_Write("[MapLoad] open %s -> %s (package %s, fd %d)", diagnosticRel, (const char*)a1,
-                    diagnosticPackage, (int32_t)result);
+        T7Log_Write("[MapLoad] open %s -> %s (package %s, fd %d, call %llu us)", diagnosticRel, (const char*)a1,
+                    diagnosticPackage, (int32_t)result,
+                    (unsigned long long)(sceKernelGetProcessTime() - openedAt));
     else if (externalRedirect)
         T7Log_Write("[Routing] external open %s -> %s: fd %d, call %llu us", path, routed, (int32_t)result,
                     (unsigned long long)(sceKernelGetProcessTime() - openedAt));
@@ -1671,6 +1923,7 @@ static const char* InternName(const char* text)
 
 static void ResetScriptClaims()
 {
+    g_modFilesRevision.fetch_add(1, std::memory_order_relaxed);
     ClaimLock locked;
     g_scriptClaimCount = 0;
 }
@@ -1689,14 +1942,30 @@ static int StackIndexOfZone(const char* zone)
 
 static bool ScriptBase(const char* name, char* base, size_t size)
 {
-    const size_t n = strlen(name);
+    if (!name || !base || size < 2)
+        return false;
 
-    if (n < 5 || n + 4 > size || name[n - 4] != '.' ||
-        (!EqualsNoCase(name + n - 3, "gsc") && !EqualsNoCase(name + n - 3, "csc")))
+    // Script names originate in engine-owned asset headers. Never strlen() a
+    // borrowed pointer: a missing terminator can cross an unreadable page.
+    char copy[kInternedMax];
+    const uintptr_t start = (uintptr_t)name;
+    size_t n = 0;
+    for (; n < sizeof(copy); ++n)
+    {
+        if (start > UINTPTR_MAX - n || !RangeReadable(start + n, 1))
+            return false;
+
+        copy[n] = name[n];
+        if (!copy[n])
+            break;
+    }
+
+    if (n >= sizeof(copy) || n < 5 || n - 4 >= size || copy[n - 4] != '.' ||
+        (!EqualsNoCase(copy + n - 3, "gsc") && !EqualsNoCase(copy + n - 3, "csc")))
         return false;
 
     for (size_t i = 0; i < n - 4; ++i)
-        base[i] = (name[i] >= 'A' && name[i] <= 'Z') ? (char)(name[i] + 32) : name[i];
+        base[i] = (copy[i] >= 'A' && copy[i] <= 'Z') ? (char)(copy[i] + 32) : copy[i];
 
     base[n - 4] = 0;
     return true;
@@ -1810,17 +2079,42 @@ static bool LoadsOvercharged(uintptr_t header)
     return BufferHas(buffer, length, "T7Overcharged") && BufferHas(buffer, length, "loadlib");
 }
 
+static bool IsLuaUiFileName(const char* name, size_t* length)
+{
+    if (!name || !length)
+        return false;
+
+    // Rawfile names are game-owned pointers. A four-byte readability check
+    // does not make strlen safe: a malformed or unterminated name can run
+    // beyond its mapping while the asset-link hook is on the game thread.
+    const uintptr_t nameAddress = (uintptr_t)name;
+    size_t n = 0;
+    for (; n < sizeof(g_modUiFiles[0]); ++n)
+    {
+        if (nameAddress > UINTPTR_MAX - n || !RangeReadable(nameAddress + n, 1))
+            return false;
+        if (name[n] == 0)
+            break;
+    }
+
+    // Require a terminator inside the exact storage bound before passing the
+    // name to ownership, suffix and logging helpers.
+    if (n == sizeof(g_modUiFiles[0]) || n < 4 || !EqualsNoCase(name + n - 4, ".lua"))
+        return false;
+
+    *length = n;
+    return true;
+}
+
 static void NoteUiFile(uintptr_t header, int index)
 {
     const char* const name = *(const char* const*)header;
+    size_t n = 0;
 
-    if (!name || !RangeReadable((uintptr_t)name, 4) || name[0] != 'u' || name[1] != 'i')
+    if (!IsLuaUiFileName(name, &n))
         return;
 
-    const size_t n = strlen(name);
-
-    if (n < 8 || !EqualsNoCase(name + n - 4, ".lua"))
-        return;
+    g_modLuaOwnership.Mark(name);
 
     const char* const mod = g_stack[index].mod.name;
     const bool dll = ContainsNoCase(name, "t7overcharged") || LoadsOvercharged(header);
@@ -1829,7 +2123,7 @@ static void NoteUiFile(uintptr_t header, int index)
 
     {
         ClaimLock locked;
-        bool filed = n >= sizeof(g_modUiFiles[0]);
+        bool filed = false;
 
         for (int i = 0; i < g_modUiFileCount && !filed; ++i)
             filed = EqualsNoCase(g_modUiFiles[i], name) && EqualsNoCase(g_modUiOwners[i], mod);
@@ -1838,6 +2132,8 @@ static void NoteUiFile(uintptr_t header, int index)
         {
             snprintf(g_modUiFiles[g_modUiFileCount], sizeof(g_modUiFiles[0]), "%s", name);
             snprintf(g_modUiOwners[g_modUiFileCount++], kNameMax, "%s", mod);
+            filed = true;
+            g_modFilesRevision.fetch_add(1, std::memory_order_relaxed);
             g_modsLuaDirty.store(true);
         }
 
@@ -1873,15 +2169,12 @@ static void NoteUiFile(uintptr_t header, int index)
 
 static void RenameStackAsset(uint64_t asset)
 {
-    if (g_loadingThread.load(std::memory_order_acquire) != (uint64_t)scePthreadSelf())
-        return;
-
     const int32_t type = *(const int32_t*)asset;
 
     if (type != kKeyValuePairs && type != kBgCache && type != kScriptParseTree && type != kRawFileAsset)
         return;
 
-    const char* const zone = (const char*)g_loadingZone.load(std::memory_order_acquire);
+    const char* const zone = (const char*)g_zoneLoadContexts.Current((uint64_t)scePthreadSelf());
 
     if (!zone || !RangeReadable((uintptr_t)zone, 1))
         return;
@@ -1937,26 +2230,40 @@ static void RenameStackAsset(uint64_t asset)
 
 static PoolGrowth* GrowthFor(int32_t type)
 {
-    // Linking can run concurrently on database workers. Avoid publishing a
-    // mutable lookup table before it is completely initialized.
-    for (PoolGrowth& growth : g_poolGrowth)
+    // The immutable allowlist is sorted by asset type. Asset linking calls
+    // this for every linked asset, so use a bounded binary search instead of
+    // scanning the complete table on the database-worker hot path.
+    size_t first = 0;
+    size_t last = sizeof(g_poolGrowth) / sizeof(g_poolGrowth[0]);
+
+    while (first < last)
     {
-        if (growth.type == type)
-            return &growth;
+        const size_t middle = first + (last - first) / 2;
+        if (g_poolGrowth[middle].type < type)
+            first = middle + 1;
+        else
+            last = middle;
     }
-    return nullptr;
+
+    return first < sizeof(g_poolGrowth) / sizeof(g_poolGrowth[0]) &&
+           g_poolGrowth[first].type == type ? &g_poolGrowth[first] : nullptr;
 }
 
 static void GrowPool(int32_t type)
 {
     PoolGrowth* const growth = GrowthFor(type);
 
-    if (!growth || growth->capped)
+    if (!growth || growth->capped.load(std::memory_order_acquire))
         return;
 
     AssetPool* const pool = (AssetPool*)(g_base + kAssetPools + sizeof(AssetPool) * (uintptr_t)type);
     if (pool->free || pool->single || pool->size != growth->size)
+    {
+        if (type == kImageAsset && !pool->free && !growth->capped.exchange(true, std::memory_order_acq_rel))
+            T7Log_Write("[Pools] image growth disabled: runtime layout is size=%u, limit=%u, single=%u; expected size=%u, limit=%u",
+                        pool->size, pool->limit, pool->single, growth->size, growth->limit);
         return;
+    }
 
     // Serialization prevents two asset loaders from creating independent
     // chains and then overwriting each other's pool->free pointer.
@@ -1967,13 +2274,20 @@ static void GrowPool(int32_t type)
         ~GrowthUnlock() { g_poolGrowthLock.clear(std::memory_order_release); }
     } unlock;
 
+    if (growth->capped.load(std::memory_order_acquire))
+        return;
+
     // Allow selected low-per-entry-cost asset pools to reach triple their
     // initial capacity (two extra originals), without enlarging heavy sound,
     // model, animation or material pools globally.
     const bool extraRoom = type == kScriptParseTree || type == kRawFileAsset || type == 22 || type == 69;
     const uint32_t multiplier = extraRoom ? 2u : 1u;
     const uint32_t ordinary = growth->limit < kPoolExtraMin ? kPoolExtraMin : growth->limit;
-    const uint32_t most = ordinary > UINT32_MAX / multiplier ? UINT32_MAX : ordinary * multiplier;
+    const uint32_t ordinaryCap = ordinary > UINT32_MAX / multiplier ? UINT32_MAX : ordinary * multiplier;
+    // Images are referenced by BO3's fixed contiguous streaming bit tables.
+    // Their overflow entries are free-list allocations, not part of that
+    // table, so keep growth bounded and leave diagnostics on the stock range.
+    const uint32_t most = type == kImageAsset ? ordinary / 4u : ordinaryCap;
     if (pool->free || pool->single || pool->size != growth->size ||
         (uint64_t)pool->limit != (uint64_t)growth->limit + growth->grown)
         return;
@@ -1983,7 +2297,8 @@ static void GrowPool(int32_t type)
         if (!growth->capped)
         {
             growth->capped = true;
-            T7Log_Write("[Pools] the %s pool is full again at %u and has already been doubled", growth->name, pool->limit);
+            T7Log_Write("[Pools] the %s pool is full again at %u and reached its bounded growth cap (+%u entries)",
+                        growth->name, pool->limit, growth->grown);
         }
 
         return;
@@ -2011,9 +2326,16 @@ static void GrowPool(int32_t type)
     const size_t byBudget = (availableBytes & ~(size_t)0x3FFF) / growth->size;
     if (step > byBudget)
         step = (uint32_t)(byBudget > UINT32_MAX ? UINT32_MAX : byBudget);
+    // A pool that cannot fit even one entry under the remaining budget
+    // must stop retrying this calculation on every asset-link callback.
+    if (!step)
+    {
+        if (!growth->capped.exchange(true, std::memory_order_acq_rel))
+            T7Log_Write("[Pools] %s cannot grow: no space for another entry in the shared budget", growth->name);
+        return;
+    }
     const size_t rawBytes = (size_t)growth->size * step;
-    if (!step || (uint64_t)pool->limit + step > UINT32_MAX ||
-        rawBytes > SIZE_MAX - 0x3FFF)
+    if ((uint64_t)pool->limit + step > UINT32_MAX || rawBytes > SIZE_MAX - 0x3FFF)
         return;
     const size_t bytes = (rawBytes + 0x3FFF) & ~(size_t)0x3FFF;
     if (g_poolGrowthBytes > kPoolGrowthBudget || bytes > kPoolGrowthBudget - g_poolGrowthBytes)
@@ -2057,6 +2379,67 @@ static void GrowPool(int32_t type)
     g_poolGrowthBytes += bytes;
 }
 
+static void NoteLevelLua(uint64_t asset)
+{
+    if (!g_usermapLevel.load(std::memory_order_acquire) || !asset ||
+        asset > UINTPTR_MAX - 16 || !RangeReadable((uintptr_t)asset, 16) ||
+        *(const int32_t*)asset != kRawFileAsset)
+        return;
+
+    // Zone and rawfile names are engine-owned pointers. Copy each byte only
+    // after its exact address has passed the readable check; never scan beyond
+    // a bounded local buffer during asset linking.
+    const auto copyReadableText = [](const char* source, char* destination, size_t capacity, size_t* length) {
+        if (!source || !destination || capacity < 2)
+            return false;
+
+        const uintptr_t start = (uintptr_t)source;
+        for (size_t i = 0; i < capacity; ++i)
+        {
+            if (start > UINTPTR_MAX - i || !RangeReadable(start + i, 1))
+                return false;
+
+            destination[i] = source[i];
+            if (!destination[i])
+            {
+                if (length)
+                    *length = i;
+                return i != 0;
+            }
+        }
+
+        destination[capacity - 1] = 0;
+        return false;
+    };
+
+    const char* const zone = (const char*)g_zoneLoadContexts.Current((uint64_t)scePthreadSelf());
+    char zoneName[kNameMax];
+    if (!copyReadableText(zone, zoneName, sizeof(zoneName), nullptr))
+        return;
+
+    char relative[kNameMax];
+    const int length = snprintf(relative, sizeof(relative), "%s.ff", zoneName);
+    if (length <= 0 || (size_t)length >= sizeof(relative))
+        return;
+
+    ListReader reading;
+    if (MapPackageFile(relative) < 0 && !EqualsNoCase(zoneName, "zm_levelcommon"))
+        return;
+
+    const uintptr_t header = *(const uintptr_t*)(asset + 8);
+    if (!header || !RangeReadable(header, 24))
+        return;
+
+    const char* const name = *(const char* const*)header;
+    char nameCopy[kInternedMax];
+    size_t nameLength = 0;
+    if (!copyReadableText(name, nameCopy, sizeof(nameCopy), &nameLength))
+        return;
+
+    if (nameLength >= 4 && EqualsNoCase(nameCopy + nameLength - 4, ".lua"))
+        g_modLuaOwnership.Mark(nameCopy);
+}
+
 static uint64_t LinkXAsset_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
                              double x0, double x1, double x2, double x3, double x4, double x5, double x6, double x7)
 {
@@ -2072,6 +2455,9 @@ static uint64_t LinkXAsset_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
 
     if (a1 && g_stackCount > 0)
         RenameStackAsset(a1);
+
+    if (a1 && g_buildMatched)
+        NoteLevelLua(a1);
 
     if (g_usermapLevel.load(std::memory_order_relaxed) && a1 && *(const int32_t*)a1 == kScriptParseTree)
     {
@@ -2122,12 +2508,9 @@ static uint64_t LoadXFile_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, 
                             uint64_t a8, double x0, double x1, double x2, double x3, double x4, double x5, double x6,
                             double x7)
 {
-    const uintptr_t zone = g_loadingZone.exchange((uintptr_t)a3, std::memory_order_acq_rel);
-    const uint64_t thread = g_loadingThread.exchange((uint64_t)scePthreadSelf(), std::memory_order_acq_rel);
+    ModLoadContexts<>::Scope loading(g_zoneLoadContexts, (uint64_t)scePthreadSelf(), (uintptr_t)a3);
     const uint64_t result = ((LoadXFile_t)g_loadXFileOriginal)(a1, a2, a3, a4, a5, a6, a7, a8, x0, x1, x2, x3, x4, x5,
                                                                x6, x7);
-    g_loadingThread.store(thread, std::memory_order_release);
-    g_loadingZone.store(zone, std::memory_order_release);
     return result;
 }
 
@@ -2152,11 +2535,11 @@ static uint64_t XPakOpen_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, u
                            double x0, double x1, double x2, double x3, double x4, double x5, double x6, double x7)
 {
     const char* const pak = (const char*)a1;
-    const char* const zone = (const char*)g_loadingZone.load(std::memory_order_acquire);
+    const char* const zone = (const char*)g_zoneLoadContexts.Current((uint64_t)scePthreadSelf());
     int index = -1;
     char inner[kNameMax];
 
-    if (pak && zone && g_loadingThread.load(std::memory_order_acquire) == (uint64_t)scePthreadSelf() &&
+    if (pak && zone &&
         RangeReadable((uintptr_t)pak, 1) && StackName(zone, &index, inner, sizeof(inner)))
     {
         ListReader reading;
@@ -2344,6 +2727,28 @@ static void Appendf(char* out, size_t size, size_t* used, const char* format, ..
 static void LogStreamGate(uint64_t waited, bool details)
 {
 #ifdef _DEBUG
+    // A diagnostic must not fault when streaming tables are unavailable
+    // during a map transition or after the engine has torn them down.
+    const struct { uintptr_t offset; size_t length; } snapshotRegions[] = {
+        { kPartsRequired, kPartWords * sizeof(uint32_t) },
+        { kPartsWanted, kPartWords * sizeof(uint32_t) },
+        { kPartsInMemory, kPartWords * sizeof(uint32_t) },
+        { kMeshRequired, kMeshWords * sizeof(uint32_t) },
+        { kMeshWanted, kMeshWords * sizeof(uint32_t) },
+        { kMeshInMemory, kMeshWords * sizeof(uint32_t) },
+        { kStreamBlobs, kStreamBlobCount * 56 },
+        { kSoundSlots, kSoundSlotCount * kSoundSlotSize },
+        { kImagePool, sizeof(uintptr_t) },
+        { kStreamLevelLoad, 1 }, { kStreamStarted, 1 }, { kStreamDone, 1 },
+        { kSoundLoaded, sizeof(float) },
+    };
+    for (const auto& region : snapshotRegions)
+        if (!RangeReadable(g_base + region.offset, region.length))
+        {
+            T7Log_Write("[Stream] %llu s: diagnostic tables unavailable during transition",
+                        (unsigned long long)(waited / 1000000));
+            return;
+        }
     const uint32_t* const required = (const uint32_t*)(g_base + kPartsRequired);
     const uint32_t* const wanted = (const uint32_t*)(g_base + kPartsWanted);
     const uint32_t* const inMemory = (const uint32_t*)(g_base + kPartsInMemory);
@@ -2425,12 +2830,14 @@ static void LogStreamGate(uint64_t waited, bool details)
 
         const uint32_t category = *(const uint8_t*)(entry + 37) < 5 ? *(const uint8_t*)(entry + 37) : 3;
         const uintptr_t item = *(const uintptr_t*)(entry + 48);
-        const uint64_t bytes = item >= 0x10000 && item < 0x800000000000ull ? *(const uint32_t*)(item + 52) : 0;
+        const uint64_t bytes = item >= 0x10000 && item <= UINTPTR_MAX - 56 &&
+                               RangeReadable(item + 52, sizeof(uint32_t))
+                             ? *(const uint32_t*)(item + 52) : 0;
 
         ++blobCount[category];
         blobBytes[category] += bytes;
 
-        if (state >= 2)
+        if (state >= 3)
         {
             ++blobLoaded[category];
             blobLoadedBytes[category] += bytes;
@@ -2498,8 +2905,12 @@ static void LogStreamGate(uint64_t waited, bool details)
         const char* const name = *(const char* const*)(entry + 288);
         const uint64_t flags = *(const uint64_t*)(entry + 32 + 40 * part);
 
-        T7Log_Write("[Stream]   not in memory: image %llu '%s' part %llu, %llu bytes, %s %llu at offset 0x%llX, key %llX",
-                    (unsigned long long)image, name && RangeReadable((uintptr_t)name, 1) ? name : "?", (unsigned long long)part,
+        // Limit the readable name span and the formatter length; validating
+        // only its first byte cannot make an unbounded %s safe.
+        constexpr size_t kDiagnosticNameMax = 96;
+        const char* const safeName = name && RangeReadable((uintptr_t)name, kDiagnosticNameMax) ? name : "?";
+        T7Log_Write("[Stream]   not in memory: image %llu '%.*s' part %llu, %llu bytes, %s %llu at offset 0x%llX, key %llX",
+                    (unsigned long long)image, (int)kDiagnosticNameMax, safeName, (unsigned long long)part,
                     (unsigned long long)*(const uint64_t*)(entry + 24 + 40 * part), (flags & 0x80) ? "xpak" : "NOT IN AN XPAK, slot",
                     (unsigned long long)(flags & 0x3F), (unsigned long long)*(const uint64_t*)(entry + 16 + 40 * part),
                     (unsigned long long)*(const uint64_t*)(entry + 8 + 40 * part));
@@ -2611,13 +3022,29 @@ static void CountBlobs(uint32_t count[5], uint32_t loaded[5])
         const uint32_t category = *(const uint8_t*)(entry + 37) < 5 ? *(const uint8_t*)(entry + 37) : 3;
         ++count[category];
 
-        if (state >= 2)
+        // State 2 is still loading; state 3+ is resident.
+        if (state >= 3)
             ++loaded[category];
     }
 }
 
 static void LogBlobs(uint64_t seconds)
 {
+    // The stall watcher can run while the renderer tears down a level.
+    // Do not let its memory inspection become another console crash.
+    const struct { uintptr_t offset; size_t bytes; } regions[] = {
+        { kBlobTick, sizeof(uint64_t) }, { kStreamPool, 2 * sizeof(uint64_t) },
+        { kBlobMegabytes, 5 * sizeof(uint64_t) },
+        { kStreamBlobs, kStreamBlobCount * 56 },
+        { kBlobGenerations, 5 * sizeof(uint32_t) },
+    };
+    for (const auto& region : regions)
+        if (!RangeReadable(g_base + region.offset, region.bytes))
+        {
+            T7Log_Write("[Blobs] %llu s: lighting diagnostic memory unavailable during transition",
+                        (unsigned long long)seconds);
+            return;
+        }
     static const char* const k_names[5] = { "probe", "volume", "sun shadow tree", "other", "sky" };
     const uint64_t tick = *(const uint64_t*)(g_base + kBlobTick);
 
@@ -2630,6 +3057,10 @@ static void LogBlobs(uint64_t seconds)
                 (uint32_t)(*(const uint64_t*)(g_base + kBlobMegabytes + 16) >> 20),
                 (uint32_t)(*(const uint64_t*)(g_base + kBlobMegabytes + 32) >> 20));
 
+    // Limit synchronous diagnostic output; some maps contain hundreds of
+    // lighting blob records. Preserve totals without dumping each record.
+    constexpr int kMaxLoggedBlobs = 24;
+    int logged = 0, omitted = 0;
     for (int i = 0; i < kStreamBlobCount; ++i)
     {
         const uintptr_t entry = g_base + kStreamBlobs + 56 * (uintptr_t)i;
@@ -2637,6 +3068,12 @@ static void LogBlobs(uint64_t seconds)
 
         if (!state)
             continue;
+        if (logged >= kMaxLoggedBlobs)
+        {
+            ++omitted;
+            continue;
+        }
+        ++logged;
 
         const uint32_t category = *(const uint8_t*)(entry + 37) < 5 ? *(const uint8_t*)(entry + 37) : 3;
         const uintptr_t item = *(const uintptr_t*)(entry + 48);
@@ -2663,6 +3100,8 @@ static void LogBlobs(uint64_t seconds)
                     *(const uint32_t*)entry, *(const uint32_t*)(entry + 4), (unsigned long long)*(const uint64_t*)(entry + 40),
                     known ? raw : "?");
     }
+    if (omitted)
+        T7Log_Write("[Blobs] %d additional active blob records omitted from bounded diagnostic dump", omitted);
 }
 
 static void NoteDroppedSpawner(uint64_t element, uint32_t time, int32_t asked)
@@ -2884,6 +3323,7 @@ struct GpuProgressSample
     uint32_t completed = 0, wanted = 0, building = 0;
     uint32_t images = 0, missingImages = 0, meshes = 0, missingMeshes = 0;
     uint32_t blobs = 0, missingBlobs = 0;
+    uint32_t blobTotalByKind[5] = {}, blobResidentByKind[5] = {};
     int32_t pending = 0;
     uint8_t started = 0, done = 0;
     float sound = 0;
@@ -2946,6 +3386,8 @@ static GpuProgressSample ReadGpuProgress()
     {
         sample.blobs += count[i];
         sample.missingBlobs += count[i] - loaded[i];
+        sample.blobTotalByKind[i] = count[i];
+        sample.blobResidentByKind[i] = loaded[i];
     }
     sample.resourcesValid = true;
     return sample;
@@ -2980,6 +3422,7 @@ static void ReportGpuProgress(const char* reason, uint64_t level, uint64_t now)
     const bool comparable = previousLevel == level && previous.frameValid && sample.frameValid &&
                             previous.label == sample.label && now >= previousAt;
     const bool advanced = comparable && previous.completed != sample.completed;
+    const bool submitted = comparable && (previous.wanted != sample.wanted || previous.building != sample.building);
     if (!comparable || advanced)
         changedAt = now;
     const uint64_t gap = previousAt && now >= previousAt && previousLevel == level ? now - previousAt : 0;
@@ -2993,11 +3436,20 @@ static void ReportGpuProgress(const char* reason, uint64_t level, uint64_t now)
                sample.frameValid ? 1u : 0u, (unsigned long long)sample.label, sample.completed, sample.wanted, sample.building,
                comparable ? (advanced ? "yes" : "no") : "unknown",
                (unsigned long long)(comparable && now >= changedAt ? (now - changedAt) / 1000 : 0));
+    ReportLine("[GPU] submission-changed=%s; completed and submission counters are observations, not proof of GPU deadlock",
+               comparable ? (submitted ? "yes" : "no") : "unknown");
     ReportLine("[GPU] resources-readable=%u pending=%d started=%u done=%u; missing required image parts=%u/%u mesh parts=%u/%u "
                "lighting blobs=%u/%u; sound-loaded=%.3f (observed counters, not a crash diagnosis)",
                sample.resourcesValid ? 1u : 0u, sample.pending, sample.started, sample.done,
                sample.missingImages, sample.images, sample.missingMeshes, sample.meshes, sample.missingBlobs, sample.blobs,
                (double)sample.sound);
+    if (sample.resourcesValid && sample.missingBlobs)
+        ReportLine("[GPU] lighting still loading (resident/total): probes %u/%u, volumes %u/%u, sun-shadow trees %u/%u, other %u/%u, sky %u/%u",
+                   sample.blobResidentByKind[0], sample.blobTotalByKind[0],
+                   sample.blobResidentByKind[1], sample.blobTotalByKind[1],
+                   sample.blobResidentByKind[2], sample.blobTotalByKind[2],
+                   sample.blobResidentByKind[3], sample.blobTotalByKind[3],
+                   sample.blobResidentByKind[4], sample.blobTotalByKind[4]);
     previous = sample;
     previousLevel = level;
     previousAt = now;
@@ -3214,6 +3666,23 @@ static void SampleStalledThreads(uint32_t round, uint64_t stalledMs)
                 *(const uint8_t*)(g_base + kStreamStarted), *(const uint8_t*)(g_base + kStreamDone), loaded[0], count[0], loaded[1],
                 count[1], loaded[2], count[2], loaded[4], count[4]);
 
+    uint64_t phaseStarted = 0;
+    const uint32_t phase = T7FrameWorkPhase_Get(&phaseStarted);
+    if (phase)
+    {
+        const char* const phaseName = phase == 1 ? "maps" : phase == 2 ? "sharing" :
+                                      phase == 3 ? "builtins/config-save" : phase == 4 ? "engine Com_Frame" :
+                                      phase == 5 ? "Lua tick" : phase == 20 ? "share/Evaluate" :
+                                      phase == 21 ? "share/hosted snapshot" : phase == 22 ? "share/Finish" :
+                                      phase == 23 ? "share/map catalog refresh" : "unknown";
+        const uint64_t phaseNow = sceKernelGetProcessTime();
+        const uint64_t phaseMs = phaseNow >= phaseStarted ? (phaseNow - phaseStarted) / 1000 : 0;
+        ReportLine("[Stall] frame callback phase: %s has not returned for %llu ms", phaseName,
+                   (unsigned long long)phaseMs);
+    }
+    else
+        ReportLine("[Stall] no BO3-Customs frame callback is currently active");
+
     ReportGpuProgress("gameplay-stall", g_levelStart.load(std::memory_order_relaxed), sceKernelGetProcessTime());
 
     for (int i = 0; i < kStreamBlobCount; ++i)
@@ -3286,6 +3755,35 @@ static void SampleThreads()
     g_stallTarget.store(0, std::memory_order_release);
 }
 
+static void ReportLoadingZones()
+{
+    if (!g_base)
+        return;
+
+    const uintptr_t table = g_base + kZoneNames;
+    int loading = 0;
+
+    for (int i = 1; i < kZoneNameSlots; ++i)
+    {
+        const uintptr_t entry = table + kZoneNameStride * (uintptr_t)i;
+        if (!RangeReadable(entry, kZoneNameStride))
+            continue;
+
+        const int32_t state = *(const int32_t*)(entry + kZoneStateAt);
+        if (state != 1)
+            continue;
+
+        char name[65];
+        memcpy(name, (const void*)entry, 64);
+        name[64] = 0;
+        ReportLine("[Stall] zone slot %d is still loading: %s", i, name[0] ? name : "(unnamed)");
+        ++loading;
+    }
+
+    if (!loading)
+        ReportLine("[Stall] no zone-name slot reports state=loading");
+}
+
 static void* StallWatch(void*)
 {
     RaiseThread();
@@ -3345,6 +3843,7 @@ static void* StallWatch(void*)
             g_poolsWanted.store(true, std::memory_order_release);
             ++idleRounds;
             ReportGpuProgress(loading ? "load-stall" : "engine-idle", start, now);
+            ReportLoadingZones();
             if (start && g_usermapLevel.load(std::memory_order_relaxed))
                 ReportDispatches();
             SampleThreads();
@@ -3488,15 +3987,27 @@ static void StartStallWatch()
             T7Log_Write("[Stall] installing the exception handler through %s failed (0x%08X)", from, (uint32_t)installed);
     }
 
-    ScePthread thread;
-    const int created = scePthreadCreate(&thread, nullptr, StallWatch, nullptr, "BO3-Customs Stall");
-    const int mirrored = scePthreadCreate(&thread, nullptr, StallMirror, nullptr, "BO3-Customs Stall Log");
-    const char* const state = created == 0 && mirrored == 0 ? "running" : "NOT started";
+    ScePthread watchThread{};
+    ScePthread mirrorThread{};
+    const int created = scePthreadCreate(&watchThread, nullptr, StallWatch, nullptr, "BO3-Customs Stall");
+    const int mirrored = scePthreadCreate(&mirrorThread, nullptr, StallMirror, nullptr, "BO3-Customs Stall Log");
+
+    int watchDetached = -1;
+    int mirrorDetached = -1;
+    if (created == 0)
+        watchDetached = scePthreadDetach(watchThread);
+    if (mirrored == 0)
+        mirrorDetached = scePthreadDetach(mirrorThread);
+
+    const char* const state = created == 0 && mirrored == 0 ? "running" :
+                              created == 0 || mirrored == 0 ? "partially running" : "NOT started";
 
     if (g_raiseException)
-        T7Log_Write("[Stall] watchdog %s (threads are sampled by a signal through %s, plus stack walks)", state, from);
+        T7Log_Write("[Stall] watchdog %s (watch create=%d detach=%d; mirror create=%d detach=%d; signal via %s)",
+                    state, created, watchDetached, mirrored, mirrorDetached, from);
     else
-        T7Log_Write("[Stall] watchdog %s (threads are sampled by stack walks only)", state);
+        T7Log_Write("[Stall] watchdog %s (watch create=%d detach=%d; mirror create=%d detach=%d; stack walks only)",
+                    state, created, watchDetached, mirrored, mirrorDetached);
 }
 
 static void FrameHeartbeat()
@@ -3602,6 +4113,29 @@ static uint64_t GpuFxQueue_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
     return ((GpuFxQueue_t)g_gpuFxQueueOriginal)(a1, a2, a3, a4, a5, a6, a7);
 }
 
+// A streamer idle flag is not a residency guarantee for its required parts.
+// This bounded scan is only used by the timeout fallback, never native readiness.
+static bool RequiredTexturePartsResident()
+{
+    const struct { uintptr_t required, resident; int words; } tables[] = {
+        { kPartsRequired, kPartsInMemory, kPartWords },
+        { kMeshRequired, kMeshInMemory, kMeshWords },
+    };
+    for (const auto& table : tables)
+    {
+        const size_t bytes = (size_t)table.words * sizeof(uint32_t);
+        if (!RangeReadable(g_base + table.required, bytes) ||
+            !RangeReadable(g_base + table.resident, bytes))
+            return false;
+        const auto* required = (const volatile uint32_t*)(g_base + table.required);
+        const auto* resident = (const volatile uint32_t*)(g_base + table.resident);
+        for (int i = 0; i < table.words; ++i)
+            if (required[i] & ~resident[i])
+                return false;
+    }
+    return true;
+}
+
 static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
                                  double x0, double x1, double x2, double x3, double x4, double x5, double x6,
                                  double x7)
@@ -3610,6 +4144,9 @@ static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         ((Hook_t)g_texturesOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
 
     if (!g_usermapLevel.load(std::memory_order_relaxed))
+        return result;
+
+    if (!RangeReadable(g_base + kScrVmTop, sizeof(uintptr_t)))
         return result;
 
     const uintptr_t top = *(const uintptr_t*)(g_base + kScrVmTop);
@@ -3628,12 +4165,14 @@ static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
                         (unsigned long long)((now - start) / 1000));
 
         g_textureWaitStart.store(0, std::memory_order_relaxed);
+        g_textureProbeAt.store(0, std::memory_order_relaxed);
         return result;
     }
 
-    if (!start)
+    if (!start || now < start)
     {
         g_textureWaitStart.store(now, std::memory_order_relaxed);
+        g_textureProbeAt.store(0, std::memory_order_relaxed);
         g_gateLogged.store(now, std::memory_order_relaxed);
         g_gateLogs.store(0, std::memory_order_relaxed);
         return result;
@@ -3641,11 +4180,24 @@ static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
 
     const uint32_t logs = g_gateLogs.load(std::memory_order_relaxed);
 
-    if (now - g_gateLogged.load(std::memory_order_relaxed) >= (logs < 12 ? kGateLogUs : kGateLogSlowUs))
+    if (now >= g_gateLogged.load(std::memory_order_relaxed) &&
+        now - g_gateLogged.load(std::memory_order_relaxed) >= (logs < 12 ? kGateLogUs : kGateLogSlowUs))
     {
         g_gateLogged.store(now, std::memory_order_relaxed);
         g_gateLogs.store(logs + 1, std::memory_order_relaxed);
-        LogStreamGate(now - start, logs % 6 == 1);
+        // A full stream report scans thousands of image/mesh records and
+        // texture metadata. Sample it sparingly while loading; the cheap
+        // heartbeat preserves visibility between detailed snapshots.
+        if (logs % 6 == 1)
+            LogStreamGate(now - start, true);
+        else if (RangeReadable(g_base + kStreamPending, sizeof(int32_t)) &&
+                 RangeReadable(g_base + kStreamStarted, 1) &&
+                 RangeReadable(g_base + kStreamDone, 1))
+            T7Log_Write("[Stream] %llu s waiting: pending %d, started %u, done %u",
+                        (unsigned long long)((now - start) / 1000000),
+                        *(const volatile int32_t*)(g_base + kStreamPending),
+                        (unsigned)*(const volatile uint8_t*)(g_base + kStreamStarted),
+                        (unsigned)*(const volatile uint8_t*)(g_base + kStreamDone));
     }
 
     if (now < start || now - start < kTextureWaitUs)
@@ -3654,10 +4206,29 @@ static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     // Never declare a custom level ready while the stream subsystem still
     // reports pending work. It can strand the renderer on incomplete lighting
     // and texture resources and turn a loading delay into a GPU-frame stall.
+    if (!RangeReadable(g_base + kStreamPending, sizeof(int32_t)) ||
+        !RangeReadable(g_base + kStreamStarted, 1) || !RangeReadable(g_base + kStreamDone, 1))
+        return result;
     const int32_t pending = *(const volatile int32_t*)(g_base + kStreamPending);
     const uint8_t streamStarted = *(const volatile uint8_t*)(g_base + kStreamStarted);
     const uint8_t streamDone = *(const volatile uint8_t*)(g_base + kStreamDone);
     if (pending != 0 || !streamStarted || !streamDone)
+        return result;
+
+    const uint64_t probedAt = g_textureProbeAt.load(std::memory_order_relaxed);
+    if (probedAt && now >= probedAt && now - probedAt < 250000)
+        return result;
+    g_textureProbeAt.store(now, std::memory_order_relaxed);
+    if (!RequiredTexturePartsResident())
+        return result;
+    g_textureProbeAt.store(0, std::memory_order_relaxed);
+
+    // A level transition or newly queued stream work invalidates this observation.
+    if (g_textureWaitStart.load(std::memory_order_relaxed) != start ||
+        !g_usermapLevel.load(std::memory_order_relaxed) ||
+        *(const volatile int32_t*)(g_base + kStreamPending) != 0 ||
+        !*(const volatile uint8_t*)(g_base + kStreamStarted) ||
+        !*(const volatile uint8_t*)(g_base + kStreamDone))
         return result;
 
     *value = 1;
@@ -3665,10 +4236,11 @@ static uint64_t TexturesLoaded_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
     if (!g_texturesForced.exchange(true, std::memory_order_relaxed))
     {
         T7Log_Write("[Stream] textures still loading after %llu s (streamer flags %u %u, pending %d, override %u) - "
-                    "the level starts and they keep streaming in",
+                    "required image/mesh parts are resident; applying the script-only fallback",
                     (unsigned long long)(kTextureWaitUs / 1000000), *(const uint8_t*)(g_base + kStreamStarted),
                     *(const uint8_t*)(g_base + kStreamDone), *(const int32_t*)(g_base + kStreamPending),
-                    *(const uint8_t*)(g_base + kStreamOverride));
+                    RangeReadable(g_base + kStreamOverride, 1)
+                        ? *(const uint8_t*)(g_base + kStreamOverride) : 0u);
         LogStreamGate(now - start, true);
     }
 
@@ -3838,6 +4410,7 @@ static int StackEntries(int from, int mode, ZoneInfo* out, int room, int* record
 
 static void SetLoaded(int count)
 {
+    g_modFilesRevision.fetch_add(1, std::memory_order_relaxed);
     g_loadedCount = 0;
 
     for (int i = 0; i < count && i < g_stackCount; ++i)
@@ -4024,11 +4597,26 @@ static void WaitForModZones(const ZoneInfo* zones, int count, int from)
 }
 
 static void TraceModTransition(const char* when, const char* level);
+static void ApplyModsAtFrontend(const ZoneInfo* zones, int count);
 
 static uint64_t LoadXAssets_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
                               double x0, double x1, double x2, double x3, double x4, double x5, double x6,
                               double x7)
 {
+    if (a1 && (uint32_t)a2 <= kMaxZoneCall)
+    {
+        const ZoneInfo* const zones = (const ZoneInfo*)a1;
+        for (uint32_t i = 0; i < (uint32_t)a2; ++i)
+            if ((zones[i].freeFlags & 0x800000) ||
+                (zones[i].name && (zones[i].allocFlags & 0x800000) && EqualsNoCase(zones[i].name, "core_frontend")))
+            {
+                T7Lua_FrontendWillLoad();
+                break;
+            }
+    }
+
+    if (a1 && (int)(uint32_t)a2 > 0 && (int)(uint32_t)a2 <= kMaxZoneCall)
+        ApplyModsAtFrontend((const ZoneInfo*)a1, (int)(uint32_t)a2);
 #ifdef _DEBUG
     if (a1 && (int)(uint32_t)a2 > 0 && (int)(uint32_t)a2 <= kMaxZoneCall &&
         (g_modCount > 0 || g_loadedCount > 0))
@@ -4123,6 +4711,7 @@ static uint64_t LoadXAssets_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4
             g_usermapLevel.store(custom, std::memory_order_release);
             g_textureWaitStart.store(0, std::memory_order_relaxed);
             g_texturesForced.store(false, std::memory_order_relaxed);
+            g_textureProbeAt.store(0, std::memory_order_relaxed);
 #ifdef _DEBUG
             g_watchLogs.store(0, std::memory_order_relaxed);
             g_heartbeatAt.store(0, std::memory_order_relaxed);
@@ -4553,6 +5142,12 @@ static void ReloadFrontend(const char* why)
     if (g_inLevel)
         return;
 
+    if (g_sessionModCount >= 0)
+    {
+        T7Log_Write("[Mods] %s; retaining the host connection instead of restarting the frontend", why);
+        return;
+    }
+
     if (!g_frontendReloadReady)
     {
         T7Log_Write("[Mods] %s; the menus show it after your next match", why);
@@ -4669,52 +5264,10 @@ static void SetRefreshOnClose(bool refresh)
 
 static void PrefetchMods()
 {
-    if (!g_loadOriginal || !ModHooksReady() || g_inLevel)
-        return;
-
-    if (AnyZoneLoading())
-    {
-        g_prefetchWanted.store(true);
-        return;
-    }
-
-    char names[kMaxStack][kNameMax];
-    const int wanted = ChosenForLoad(names);
-    int keep = 0;
-
-    while (keep < g_loadedCount && keep < wanted && EqualsNoCase(g_loaded[keep], names[keep]))
-        ++keep;
-
-    if (keep == wanted || keep < g_loadedCount)
-        return;
-
-    const int mode = LoadedModeCommon();
-
-    if (mode < 0)
-    {
-        LoadModeCommonForMods();
-
-        for (int i = 0; i < g_loadedCount; ++i)
-            NoteUnshown(g_loaded[i]);
-
-        g_modsLuaDirty.store(true);
-        return;
-    }
-
-    if (!ModeCommonOnTop())
-    {
-        T7Log_Write("[Mods] another zone sits above %s, so the ticked mods load when MODS closes",
-                    k_modeCommons[mode]);
-        g_modsLuaDirty.store(true);
-        return;
-    }
-
-    T7Log_Write("[Mods] loading %d ticked mod(s) while MODS is open; the menus refresh when it closes",
-                wanted - keep);
-    AppendMods(names, wanted, mode);
-
-    for (int i = keep; i < wanted; ++i)
-        NoteUnshown(names[i]);
+    // A selected zone can replace UI assets even before it is known to be a
+    // UI mod. Keep the active Mods overlay intact until its close callback.
+    if (!g_inLevel)
+        SetRefreshOnClose(true);
 }
 
 static void ApplyModsNow()
@@ -4722,7 +5275,7 @@ static void ApplyModsNow()
     if (!g_loadOriginal || !ModHooksReady() || g_inLevel)
         return;
 
-    if (AnyZoneLoading())
+    if (!g_frontendApplying && (g_frontendApplyPending || AnyZoneLoading()))
     {
         g_applyWanted.store(true);
         return;
@@ -4738,6 +5291,23 @@ static void ApplyModsNow()
     if (keep == g_loadedCount && keep == wanted)
         return;
 
+    if (g_loadedCount > 0 && (keep < g_loadedCount || g_sessionModCount >= 0) &&
+        !T7Lua_PrepareModUiUnload())
+        return;
+
+    if (g_sessionModCount < 0 && !g_frontendApplying)
+    {
+        if (!g_frontendReloadReady)
+        {
+            T7Log_Write("[Mods] frontend shutdown is unavailable; keeping loaded zones until the next mode change");
+            return;
+        }
+        g_frontendApplySince = sceKernelGetProcessTime();
+        g_frontendApplyPending = true;
+        ReloadFrontend("mod changes wait for the current frontend to shut down");
+        return;
+    }
+
     const int mode = LoadedModeCommon();
 
     if (mode < 0)
@@ -4751,6 +5321,27 @@ static void ApplyModsNow()
     if (!ModeCommonOnTop())
     {
         T7Log_Write("[Mods] another zone sits above the mods, so the changes apply when your next match starts");
+        return;
+    }
+
+    if (g_sessionModCount >= 0)
+    {
+        // Prepare a changed host stack through the same whole-common load
+        // transaction used before a level, rather than append it to an already
+        // initialized common zone. A matching manually enabled stack returned
+        // above and must not be reloaded on every join.
+        T7Log_Write("[Mods] preparing the host stack with a fresh %s transaction (%d loaded, %d selected)",
+                    k_modeCommons[mode], g_loadedCount, wanted);
+        if (*(const int32_t*)(g_base + kKeepAssetUse) == 0)
+        {
+            ((void (*)())(g_base + kRenderSync))();
+            ClearAssetsInUse();
+        }
+        ZoneInfo common{};
+        common.name = k_modeCommons[mode];
+        common.allocFlags = kModeCommonFlags;
+        common.freeFlags = kModeCommonFlags;
+        LoadXAssets_h((uint64_t)&common, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         return;
     }
 
@@ -4787,10 +5378,34 @@ static void ApplyModsNow()
     if (wanted > keep)
         AppendMods(names, wanted, mode);
 
+    if (g_frontendApplying)
+        return;
     if (removedUi && g_reloadCheck)
         g_reloadForced = true;
     else if (removedUi)
         ReloadFrontend("a mod with menu files was unloaded");
+}
+
+static void ApplyModsAtFrontend(const ZoneInfo* zones, int count)
+{
+    if (!g_frontendApplyPending || g_frontendApplying)
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        if (!zones[i].name || !(zones[i].allocFlags & 0x800000) ||
+            !EqualsNoCase(zones[i].name, "core_frontend"))
+            continue;
+        g_frontendApplyPending = false;
+        g_applyWanted.store(false);
+        g_frontendApplying = true;
+        g_frontendApplyLoading = true;
+        T7Log_Write("[Mods] applying queued changes before the new core_frontend loads");
+        // The database serializes these zone requests before the new frontend.
+        // Do not restart it again after the mod zones finish.
+        ApplyModsNow();
+        g_frontendApplying = false;
+        break;
+    }
 }
 
 #ifdef _DEBUG
@@ -4798,19 +5413,33 @@ static void TraceMapFastfilePreflight(const char* level)
 {
     ListReader reading;
     const int package = MapPackage(level);
-    if (package >= 0)
-    {
+    if (package < 0)
+        return;
+
+    const auto traceFile = [&](const char* extension) {
         char filename[kNameMax + 4];
         char resolved[256] = {};
-        SceKernelStat st{};
-        snprintf(filename, sizeof(filename), "%s.ff", level);
+        SceKernelStat packageStat{};
+        snprintf(filename, sizeof(filename), "%s.%s", level, extension);
         const bool registered = FindPackageFile(g_packages[package], filename, resolved, sizeof(resolved));
-        const int statResult = registered ? sceKernelStat(resolved, &st) : -1;
-        T7Log_Write("[MapLoad] preflight %s: ff=%s, path=%s, size=%lld, files=%d/%d",
-                    level, registered && statResult == 0 ? "present" : "MISSING",
+
+        char nativePath[256] = {};
+        SceKernelStat nativeStat{};
+        const int nativePathLength = snprintf(nativePath, sizeof(nativePath), "/app0/zone/%s", filename);
+        const int nativeResult = nativePathLength > 0 && (size_t)nativePathLength < sizeof(nativePath)
+                                     ? sceKernelStat(nativePath, &nativeStat)
+                                     : -1;
+        T7Log_Write("[MapLoad] preflight %s.%s: package=%s path=%s size=%lld; app0=%s stat=%d path=%s size=%lld; files=%d/%d",
+                    level, extension, registered ? "present" : "MISSING",
                     resolved[0] ? resolved : "(unresolved)",
-                    statResult == 0 ? (long long)st.st_size : -1LL, g_fileCount, kMaxFiles);
-    }
+                    registered && sceKernelStat(resolved, &packageStat) == 0 ? (long long)packageStat.st_size : -1LL,
+                    nativeResult == 0 ? "present" : "MISSING", nativeResult,
+                    nativePath[0] ? nativePath : "(unresolved)",
+                    nativeResult == 0 ? (long long)nativeStat.st_size : -1LL, g_fileCount, kMaxFiles);
+    };
+
+    traceFile("ff");
+    traceFile("fd");
 }
 #endif
 
@@ -4892,12 +5521,16 @@ static uint64_t LoadLevelZones_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t
         TraceModTransition("prepared level zones", diagnosticLevel);
 #endif
     }
+#ifdef _DEBUG
+    const uint64_t nativeStarted = sceKernelGetProcessTime();
+#endif
     const uint64_t result = ((Hook_t)g_levelZonesOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
 #ifdef _DEBUG
     if (named)
     {
-        T7Log_Write("[Transition] native level-zone result for %s: 0x%llX", diagnosticLevel,
-                    (unsigned long long)result);
+        T7Log_Write("[Transition] native level-zone result for %s: 0x%llX, call %llu us", diagnosticLevel,
+                    (unsigned long long)result,
+                    (unsigned long long)(sceKernelGetProcessTime() - nativeStarted));
         TraceModTransition("after level zones", diagnosticLevel);
     }
 #endif
@@ -5620,7 +6253,7 @@ static bool MoviePlayable(const char* path, char* why, size_t whySize)
     return true;
 }
 
-static void ScanMovies()
+static bool ScanMovies()
 {
     static char names[64][kListedNameMax];
 
@@ -5632,36 +6265,60 @@ static void ScanMovies()
         for (int place = 0; place < 2; ++place)
         {
             const char* const base = place == 0 ? g_packages[i].folder : g_packages[i].alternate;
-
             if (!base[0])
                 continue;
 
             char folder[224];
-            snprintf(folder, sizeof(folder), "%s/video", base);
+            const int folderLength = snprintf(folder, sizeof(folder), "%s/video", base);
+            if (folderLength < 0 || (size_t)folderLength >= sizeof(folder))
+            {
+                MarkScanFailure(base, FolderScanStatus::NameTooLong, folderLength);
+                return false;
+            }
 
-            const int count = ListFolder(folder, false, names, 64);
+            FolderScanResult listing = ListFolder(folder, false, names, 64, true);
+            if (!AcceptFolderResult(folder, listing))
+                return false;
+            if (listing.status == FolderScanStatus::Missing)
+                continue;
 
-            for (int n = 0; n < count; ++n)
+            for (int n = 0; n < listing.count; ++n)
             {
                 const size_t length = strlen(names[n]);
-
                 if (length <= 4 || !EqualsNoCase(names[n] + length - 4, ".mkv"))
                     continue;
 
-                bool taken = false;
-
-                for (int m = 0; m < g_movieCount && !taken; ++m)
-                    taken = strlen(g_movies[m].name) == length - 4 && strncmp(g_movies[m].file, names[n], length - 4) == 0;
-
-                if (taken || g_movieCount >= (int)(sizeof(g_movies) / sizeof(g_movies[0])))
+                bool alreadyListed = false;
+                for (int m = 0; m < g_movieCount && !alreadyListed; ++m)
+                {
+                    alreadyListed = strlen(g_movies[m].name) == length - 4 &&
+                                    strncmp(g_movies[m].file, names[n], length - 4) == 0;
+                }
+                if (alreadyListed)
                     continue;
 
-                char path[320];
-                char why[160];
-                snprintf(path, sizeof(path), "%s/%s", folder, names[n]);
-
+                char path[320], why[160];
+                const int pathLength = snprintf(path, sizeof(path), "%s/%s", folder, names[n]);
+                if (pathLength < 0 || (size_t)pathLength >= sizeof(path))
+                {
+                    MarkScanFailure(folder, FolderScanStatus::NameTooLong, pathLength);
+                    return false;
+                }
                 if (!MoviePlayable(path, why, sizeof(why)))
                     continue;
+
+                if (g_movieCount >= (int)(sizeof(g_movies) / sizeof(g_movies[0])))
+                {
+                    MarkScanFailure("movie catalog", FolderScanStatus::CapacityExceeded, 0);
+                    return false;
+                }
+                if (length >= sizeof(g_movies[0].file) ||
+                    length - 4 >= sizeof(g_movies[0].name) ||
+                    strlen(folder) >= sizeof(g_movies[0].folder))
+                {
+                    MarkScanFailure(path, FolderScanStatus::NameTooLong, 0);
+                    return false;
+                }
 
                 Movie& movie = g_movies[g_movieCount++];
                 snprintf(movie.file, sizeof(movie.file), "%s", names[n]);
@@ -5671,6 +6328,7 @@ static void ScanMovies()
             }
         }
     }
+    return true;
 }
 
 static void FindPreview(Package& package, const char* json)
@@ -5709,7 +6367,66 @@ static void FindPreview(Package& package, const char* json)
 
 static bool AllDigits(const char* text);
 
-static void BuildCustomMapsLua()
+static bool AppendChecked(char* out, size_t size, size_t* used, const char* text)
+{
+    if (!out || !used || !text || !size || *used >= size)
+        return false;
+
+    const size_t available = size - *used;
+    const int length = snprintf(out + *used, available, "%s", text);
+    if (length < 0 || (size_t)length >= available)
+    {
+        out[size - 1] = 0;
+        *used = size - 1;
+        return false;
+    }
+
+    *used += (size_t)length;
+    return true;
+}
+
+static bool AppendLuaStringChecked(char* out, size_t size, size_t* used, const char* text)
+{
+    if (!out || !used || !text || *used + 3 > size)
+        return false;
+
+    out[(*used)++] = '"';
+    for (const unsigned char* c = (const unsigned char*)text; *c; ++c)
+    {
+        size_t needed = 0;
+        if (*c == '"' || *c == '\\' || *c == '\n')
+            needed = 2;
+        else if (*c >= 0x20)
+            needed = 1;
+
+        if (*used + needed + 2 > size)
+        {
+            out[*used] = 0;
+            return false;
+        }
+
+        if (*c == '"' || *c == '\\')
+        {
+            out[(*used)++] = '\\';
+            out[(*used)++] = (char)*c;
+        }
+        else if (*c == '\n')
+        {
+            out[(*used)++] = '\\';
+            out[(*used)++] = 'n';
+        }
+        else if (*c >= 0x20)
+        {
+            out[(*used)++] = (char)*c;
+        }
+    }
+
+    out[(*used)++] = '"';
+    out[*used] = 0;
+    return true;
+}
+
+static bool BuildCustomMapsLua()
 {
     char* const out = g_customMapsLua;
     const size_t size = sizeof(g_customMapsLua);
@@ -5720,34 +6437,30 @@ static void BuildCustomMapsLua()
     size_t used = 0;
 
     out[0] = 0;
-    Append(out, size, &used, "rawset(_G, \"BO3CustomMaps\", {\n");
+    if (!AppendChecked(out, size, &used, "rawset(_G, \"BO3CustomMaps\", {\n"))
+        return false;
 
     for (int i = 0; i < g_packageCount; ++i)
     {
         Package& package = g_packages[i];
         const bool zombies = strncmp(package.name, "zm_", 3) == 0;
         const bool multiplayer = strncmp(package.name, "mp_", 3) == 0;
-
         if (!package.map || (!zombies && !multiplayer))
             continue;
 
         char path[320];
-        FindPackageFile(package, "workshop.json", path, sizeof(path));
-
+        const bool hasWorkshopInfo = FindPackageFile(package, "workshop.json", path, sizeof(path));
         char title[160];
         snprintf(title, sizeof(title), "%s", package.name);
         char workshop[32] = {};
         raw[0] = 0;
 
-        char* const json = ReadSmallFile(path, 64 * 1024);
-
+        char* const json = hasWorkshopInfo ? ReadSmallFile(path, 64 * 1024) : nullptr;
         if (json)
         {
             if (!JsonString(json, "Title", title, sizeof(title)) || !title[0])
                 snprintf(title, sizeof(title), "%s", package.name);
-
             JsonString(json, "Description", raw, sizeof(raw));
-
             if (!JsonString(json, "PublisherID", workshop, sizeof(workshop)) || !AllDigits(workshop))
                 workshop[0] = 0;
         }
@@ -5759,19 +6472,29 @@ static void BuildCustomMapsLua()
         char picture[320];
         char previewName[96];
         char loadingName[96];
-
         const bool preview = package.preview[0] != 0;
         const bool loading = FindPackageFile(package, "loadingimage.png", picture, sizeof(picture));
-        snprintf(previewName, sizeof(previewName), T7_USERMAP_PREVIEW_PREFIX "%s", package.name);
-        snprintf(loadingName, sizeof(loadingName), T7_USERMAP_LOADING_PREFIX "%s", package.name);
+        const int previewLength = snprintf(previewName, sizeof(previewName),
+                                           T7_USERMAP_PREVIEW_PREFIX "%s", package.name);
+        const int loadingLength = snprintf(loadingName, sizeof(loadingName),
+                                           T7_USERMAP_LOADING_PREFIX "%s", package.name);
+        if (previewLength < 0 || (size_t)previewLength >= sizeof(previewName) ||
+            loadingLength < 0 || (size_t)loadingLength >= sizeof(loadingName))
+        {
+            T7Log_Write("[Maps] %s cannot be represented in the map UI list", package.name);
+            return false;
+        }
 
         char movieName[kNameMax + 8];
-        snprintf(movieName, sizeof(movieName), "%s_load", package.name);
-        bool movie = false;
+        const int movieNameLength = snprintf(movieName, sizeof(movieName), "%s_load", package.name);
+        if (movieNameLength < 0 || (size_t)movieNameLength >= sizeof(movieName))
+            return false;
 
+        bool movie = false;
         for (int m = 0; m < g_movieCount && !movie; ++m)
             movie = g_movies[m].package == i && EqualsNoCase(g_movies[m].name, movieName);
 
+        bool added = false;
         for (int attempt = 0; attempt < 2; ++attempt)
         {
             if (attempt)
@@ -5782,71 +6505,69 @@ static void BuildCustomMapsLua()
             }
 
             size_t length = 0;
+            bool complete = true;
             entry[0] = 0;
-            Append(entry, sizeof(entry), &length, "  { id = ");
-            AppendLuaString(entry, sizeof(entry), &length, package.name);
-            Append(entry, sizeof(entry), &length, zombies ? ", mode = \"zm\"" : ", mode = \"mp\"");
-            Append(entry, sizeof(entry), &length, ", name = ");
-            AppendLuaString(entry, sizeof(entry), &length, title);
-            Append(entry, sizeof(entry), &length, ", desc = ");
-            AppendLuaString(entry, sizeof(entry), &length, description);
+            if (!AppendChecked(entry, sizeof(entry), &length, "  { id = ")) complete = false;
+            if (!AppendLuaStringChecked(entry, sizeof(entry), &length, package.name)) complete = false;
+            if (!AppendChecked(entry, sizeof(entry), &length, zombies ? ", mode = \"zm\"" : ", mode = \"mp\"")) complete = false;
+            if (!AppendChecked(entry, sizeof(entry), &length, ", name = ")) complete = false;
+            if (!AppendLuaStringChecked(entry, sizeof(entry), &length, title)) complete = false;
+            if (!AppendChecked(entry, sizeof(entry), &length, ", desc = ")) complete = false;
+            if (!AppendLuaStringChecked(entry, sizeof(entry), &length, description)) complete = false;
 
             if (workshop[0])
             {
-                Append(entry, sizeof(entry), &length, ", ugc = ");
-                AppendLuaString(entry, sizeof(entry), &length, workshop);
+                if (!AppendChecked(entry, sizeof(entry), &length, ", ugc = ")) complete = false;
+                if (!AppendLuaStringChecked(entry, sizeof(entry), &length, workshop)) complete = false;
             }
-
             if (preview)
             {
-                Append(entry, sizeof(entry), &length, ", preview = ");
-                AppendLuaString(entry, sizeof(entry), &length, previewName);
+                if (!AppendChecked(entry, sizeof(entry), &length, ", preview = ")) complete = false;
+                if (!AppendLuaStringChecked(entry, sizeof(entry), &length, previewName)) complete = false;
             }
-
             if (loading)
             {
-                Append(entry, sizeof(entry), &length, ", loading = ");
-                AppendLuaString(entry, sizeof(entry), &length, loadingName);
+                if (!AppendChecked(entry, sizeof(entry), &length, ", loading = ")) complete = false;
+                if (!AppendLuaStringChecked(entry, sizeof(entry), &length, loadingName)) complete = false;
             }
-
             if (movie)
             {
-                Append(entry, sizeof(entry), &length, ", movie = ");
-                AppendLuaString(entry, sizeof(entry), &length, movieName);
+                if (!AppendChecked(entry, sizeof(entry), &length, ", movie = ")) complete = false;
+                if (!AppendLuaStringChecked(entry, sizeof(entry), &length, movieName)) complete = false;
             }
+            if (!AppendChecked(entry, sizeof(entry), &length, " },\n")) complete = false;
 
-            Append(entry, sizeof(entry), &length, " },\n");
-
-            if (used + length + sizeof(k_tail) < size)
+            if (complete && used + length + sizeof(k_tail) <= size)
             {
                 memcpy(out + used, entry, length + 1);
                 used += length;
                 ++g_listedMaps;
+                added = true;
                 break;
             }
+        }
 
-            if (attempt)
-                T7Log_Write("[Maps] %s left out of the map list: the list is full", package.name);
+        if (!added)
+        {
+            T7Log_Write("[Maps] %s cannot fit in the generated map list", package.name);
+            return false;
         }
     }
 
-    Append(out, size, &used, k_tail);
+    return AppendChecked(out, size, &used, k_tail);
 }
 
 static char g_mapsTableLua[sizeof(g_customMapsLua) + 64 * 1024 + 64];
 
-static void BuildMapsTableLua()
+static bool BuildMapsTableLua()
 {
     char* const source = T7LuaFiles::Read("ui_scripts/maptable.lua", 64 * 1024);
-
     if (!source)
-    {
-        g_mapsTableLua[0] = 0;
-        return;
-    }
+        return false;
 
-    snprintf(g_mapsTableLua, sizeof(g_mapsTableLua), "%s%s", g_customMapsLua, source);
+    const int length = snprintf(g_mapsTableLua, sizeof(g_mapsTableLua), "%s%s", g_customMapsLua, source);
     free(source);
+    return length >= 0 && (size_t)length < sizeof(g_mapsTableLua);
 }
 
 static bool ModNameValid(const char* name)
@@ -5979,57 +6700,90 @@ static void ReadModInfo(Mod& mod)
     free(json);
 }
 
-static void ScanMods(const char* data)
+static bool ScanMods(const char* data)
 {
     char root[224];
-    snprintf(root, sizeof(root), "%s/mods", data);
+    const int rootLength = snprintf(root, sizeof(root), "%s/mods", data);
+    if (rootLength < 0 || (size_t)rootLength >= sizeof(root))
+    {
+        MarkScanFailure(data, FolderScanStatus::NameTooLong, rootLength);
+        return false;
+    }
 
     static char folders[kMaxMods][kListedNameMax];
-    const int count = ListFolder(root, true, folders, kMaxMods);
+    FolderScanResult listing = ListFolder(root, true, folders, kMaxMods, true);
+    if (!AcceptFolderResult(root, listing))
+        return false;
+    if (listing.status == FolderScanStatus::Missing)
+        return true;
 
-    for (int i = 0; i < count && g_modCount < kMaxMods; ++i)
+    for (int i = 0; i < listing.count; ++i)
     {
         if (!ModNameValid(folders[i]) || FindMod(folders[i]) >= 0)
             continue;
 
-        char base[224];
-        char zone[224];
-        snprintf(base, sizeof(base), "%s/%s", root, folders[i]);
-        snprintf(zone, sizeof(zone), "%s/zone", base);
-
-        Mod& mod = g_mods[g_modCount];
-        free(mod.description);
-        memset(&mod, 0, sizeof(mod));
-        snprintf(mod.name, sizeof(mod.name), "%s", folders[i]);
-
-        bool atBase = false;
-        bool any = false;
-
-        for (int k = 0; k < kModZoneKinds; ++k)
+        char base[224], zone[224];
+        const int baseLength = snprintf(base, sizeof(base), "%s/%s", root, folders[i]);
+        const int zoneLength = snprintf(zone, sizeof(zone), "%s/zone", base);
+        if (baseLength < 0 || (size_t)baseLength >= sizeof(base) ||
+            zoneLength < 0 || (size_t)zoneLength >= sizeof(zone))
         {
-            char file[288];
-            SceKernelStat st;
-            snprintf(file, sizeof(file), "%s/%s.ff", base, k_modZones[k]);
-            const bool here = sceKernelStat(file, &st) == 0;
-            snprintf(file, sizeof(file), "%s/%s.ff", zone, k_modZones[k]);
-            const bool inZone = !here && sceKernelStat(file, &st) == 0;
-
-            mod.zones[k] = here || inZone;
-            atBase = atBase || here;
-            any = any || mod.zones[k];
+            MarkScanFailure(root, FolderScanStatus::NameTooLong, 0);
+            return false;
         }
 
-        if (!any)
+        Mod candidate{};
+        snprintf(candidate.name, sizeof(candidate.name), "%s", folders[i]);
+        bool atBase = false;
+        bool hasZones = false;
+
+        for (int kind = 0; kind < kModZoneKinds; ++kind)
+        {
+            char file[288];
+            SceKernelStat stat{};
+            int pathLength = snprintf(file, sizeof(file), "%s/%s.ff", base, k_modZones[kind]);
+            const int baseStat = pathLength > 0 && (size_t)pathLength < sizeof(file)
+                                     ? sceKernelStat(file, &stat) : -1;
+            if (baseStat < 0 && baseStat != kKernelErrorNoEntry)
+            {
+                MarkScanFailure(file, FolderScanStatus::StatFailed, baseStat);
+                return false;
+            }
+            const bool atBaseKind = baseStat == 0;
+
+            pathLength = snprintf(file, sizeof(file), "%s/%s.ff", zone, k_modZones[kind]);
+            const int zoneStat = pathLength > 0 && (size_t)pathLength < sizeof(file)
+                                     ? sceKernelStat(file, &stat) : -1;
+            if (!atBaseKind && zoneStat < 0 && zoneStat != kKernelErrorNoEntry)
+            {
+                MarkScanFailure(file, FolderScanStatus::StatFailed, zoneStat);
+                return false;
+            }
+            const bool inZoneKind = !atBaseKind && zoneStat == 0;
+
+            candidate.zones[kind] = atBaseKind || inZoneKind;
+            atBase = atBase || atBaseKind;
+            hasZones = hasZones || candidate.zones[kind];
+        }
+
+        if (!hasZones)
             continue;
+        if (g_modCount >= kMaxMods)
+        {
+            MarkScanFailure("mod catalog", FolderScanStatus::CapacityExceeded, 0);
+            return false;
+        }
 
-        snprintf(mod.folder, sizeof(mod.folder), "%s", atBase ? base : zone);
-        snprintf(mod.alternate, sizeof(mod.alternate), "%s", atBase ? zone : base);
-        ReadModInfo(mod);
-        ++g_modCount;
-
-        T7Log_Write("[Mods] found %s (%s):%s%s%s%s", mod.name, mod.title, mod.zones[0] ? " core_mod" : "",
-                    mod.zones[1] ? " zm_mod" : "", mod.zones[2] ? " mp_mod" : "", mod.zones[3] ? " cp_mod" : "");
+        snprintf(candidate.folder, sizeof(candidate.folder), "%s", atBase ? base : zone);
+        snprintf(candidate.alternate, sizeof(candidate.alternate), "%s", atBase ? zone : base);
+        ReadModInfo(candidate);
+        g_mods[g_modCount] = candidate;
+        Mod& mod = g_mods[g_modCount++];
+        T7Log_Write("[Mods] found %s (%s):%s%s%s%s", mod.name, mod.title,
+                    mod.zones[0] ? " core_mod" : "", mod.zones[1] ? " zm_mod" : "",
+                    mod.zones[2] ? " mp_mod" : "", mod.zones[3] ? " cp_mod" : "");
     }
+    return true;
 }
 
 static bool WriteChosenMods(const char (*names)[kNameMax], int count)
@@ -6166,6 +6920,19 @@ static void BuildModsLua()
 
     Append(out, size, &used, "})\nrawset(_G, \"BO3CustomsChosenMod\", ");
     AppendLuaString(out, size, &used, g_chosenCount > 0 ? g_chosen[0] : "");
+    Append(out, size, &used, ")\nrawset(_G, \"BO3CustomsSessionMods\", ");
+    if (g_sessionModCount >= 0)
+    {
+        Append(out, size, &used, "{");
+        for (int i = 0; i < g_sessionModCount; ++i)
+        {
+            AppendLuaString(out, size, &used, g_sessionMods[i]);
+            Append(out, size, &used, ", ");
+        }
+        Append(out, size, &used, "}");
+    }
+    else
+        Append(out, size, &used, "nil");
     Append(out, size, &used, ")\nrawset(_G, \"BO3CustomsActiveMods\", {\n");
 
     int first = -1;
@@ -6400,8 +7167,162 @@ static bool BuildMatches(uintptr_t base)
     return true;
 }
 
-static void ScanAll()
+// Mod.description pointers are shallow-copied here. The refresh owner must call
+// exactly one of CommitCatalog (free old descriptions) or RestoreCatalog
+// (free candidate descriptions and restore the old pointer set).
+struct CatalogSnapshot
 {
+    Package packages[kMaxPackages];
+    int packageCount;
+    File files[kMaxFiles];
+    int fileCount;
+    Movie movies[64];
+    int movieCount;
+    Mod mods[kMaxMods];
+    int modCount;
+    int levelCommon;
+    int listedMaps;
+    char customMapsLua[sizeof(g_customMapsLua)];
+    char mapsTableLua[sizeof(g_mapsTableLua)];
+    bool modsLuaDirty;
+};
+static CatalogSnapshot* CaptureCatalog()
+{
+    CatalogSnapshot* const snapshot = (CatalogSnapshot*)malloc(sizeof(CatalogSnapshot));
+    if (!snapshot)
+        return nullptr;
+
+    memcpy(snapshot->packages, g_packages, sizeof(g_packages));
+    snapshot->packageCount = g_packageCount;
+    memcpy(snapshot->files, g_files, sizeof(g_files));
+    snapshot->fileCount = g_fileCount;
+    memcpy(snapshot->movies, g_movies, sizeof(g_movies));
+    snapshot->movieCount = g_movieCount;
+    memcpy(snapshot->mods, g_mods, sizeof(g_mods));
+    snapshot->modCount = g_modCount;
+    snapshot->levelCommon = g_levelCommon;
+    snapshot->listedMaps = g_listedMaps;
+    memcpy(snapshot->customMapsLua, g_customMapsLua, sizeof(g_customMapsLua));
+    memcpy(snapshot->mapsTableLua, g_mapsTableLua, sizeof(g_mapsTableLua));
+    snapshot->modsLuaDirty = g_modsLuaDirty.load();
+    return snapshot;
+}
+static void ReleaseCandidateMods()
+{
+    for (int i = 0; i < g_modCount; ++i)
+    {
+        free(g_mods[i].description);
+        g_mods[i].description = nullptr;
+    }
+}
+static void RestoreCatalog(CatalogSnapshot* snapshot)
+{
+    if (g_scanCandidateActive)
+        ReleaseCandidateMods();
+    g_scanCandidateActive = false;
+    memcpy(g_packages, snapshot->packages, sizeof(g_packages));
+    g_packageCount = snapshot->packageCount;
+    memcpy(g_files, snapshot->files, sizeof(g_files));
+    g_fileCount = snapshot->fileCount;
+    memcpy(g_movies, snapshot->movies, sizeof(g_movies));
+    g_movieCount = snapshot->movieCount;
+    memcpy(g_mods, snapshot->mods, sizeof(g_mods));
+    g_modCount = snapshot->modCount;
+    g_levelCommon = snapshot->levelCommon;
+    g_listedMaps = snapshot->listedMaps;
+    memcpy(g_customMapsLua, snapshot->customMapsLua, sizeof(g_customMapsLua));
+    memcpy(g_mapsTableLua, snapshot->mapsTableLua, sizeof(g_mapsTableLua));
+    g_modsLuaDirty.store(snapshot->modsLuaDirty);
+    free(snapshot);
+}
+static void CommitCatalog(CatalogSnapshot* snapshot)
+{
+    for (int i = 0; i < snapshot->modCount; ++i)
+        free(snapshot->mods[i].description);
+    free(snapshot);
+    g_scanCandidateActive = false;
+}
+static bool PathUsesDataRoot(const char* path, const char* root)
+{
+    if (!path || !root)
+        return false;
+
+    const size_t rootLength = strlen(root);
+    return strncmp(path, root, rootLength) == 0 &&
+           (path[rootLength] == 0 || path[rootLength] == '/');
+}
+
+static bool CatalogUsesDataRoot(const char* root)
+{
+    for (int i = 0; i < g_packageCount; ++i)
+    {
+        if (PathUsesDataRoot(g_packages[i].folder, root) ||
+            PathUsesDataRoot(g_packages[i].alternate, root))
+            return true;
+    }
+    for (int i = 0; i < g_modCount; ++i)
+    {
+        if (PathUsesDataRoot(g_mods[i].folder, root) ||
+            PathUsesDataRoot(g_mods[i].alternate, root))
+            return true;
+    }
+    return false;
+}
+
+static bool CheckDataRoot(const char* root, bool requirePresent, bool* present)
+{
+    if (present)
+        *present = false;
+
+    const int fd = sceKernelOpen(root, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    if (fd < 0)
+    {
+        if (fd == kKernelErrorNoEntry && !requirePresent && !CatalogUsesDataRoot(root))
+            return true;
+
+        MarkScanFailure(root, FolderScanStatus::OpenFailed, fd);
+        return false;
+    }
+
+    const int closeResult = sceKernelClose(fd);
+    if (closeResult < 0)
+    {
+        MarkScanFailure(root, FolderScanStatus::CloseFailed, closeResult);
+        return false;
+    }
+
+    if (present)
+        *present = true;
+    return true;
+}
+
+static bool ScanAll()
+{
+    g_scanFailed = false;
+    g_scanCandidateActive = false;
+    g_scanFailure[0] = 0;
+
+    constexpr size_t kRootCount = 1 + sizeof(k_driveRoots) / sizeof(k_driveRoots[0]);
+    char dataRoots[kRootCount][64] = {};
+    bool rootPresent[kRootCount] = {};
+
+    snprintf(dataRoots[0], sizeof(dataRoots[0]), "/data/BO3-Customs");
+    if (!CheckDataRoot(dataRoots[0], false, &rootPresent[0]))
+        return false;
+
+    for (size_t i = 0; i < sizeof(k_driveRoots) / sizeof(k_driveRoots[0]); ++i)
+    {
+        const int length = snprintf(dataRoots[i + 1], sizeof(dataRoots[i + 1]),
+                                    "/%s/BO3-Customs", k_driveRoots[i]);
+        if (length < 0 || (size_t)length >= sizeof(dataRoots[i + 1]))
+        {
+            MarkScanFailure(k_driveRoots[i], FolderScanStatus::NameTooLong, length);
+            return false;
+        }
+        if (!CheckDataRoot(dataRoots[i + 1], false, &rootPresent[i + 1]))
+            return false;
+    }
+
     g_packageCount = 0;
     g_fileCount = 0;
     g_movieCount = 0;
@@ -6409,24 +7330,68 @@ static void ScanAll()
     g_listedMaps = 0;
     g_modCount = 0;
 
-    ScanUsermaps("/data/BO3-Customs");
-    ScanSharedZones("/data/BO3-Customs");
-    ScanMods("/data/BO3-Customs");
+    // The transaction owner retains old description allocations until commit.
+    memset(g_mods, 0, sizeof(g_mods));
+    g_scanCandidateActive = true;
 
-    for (const char* const drive : k_driveRoots)
+    for (size_t i = 0; i < kRootCount; ++i)
     {
-        char data[64];
-        snprintf(data, sizeof(data), "/%s/BO3-Customs", drive);
-        ScanUsermaps(data);
-        ScanSharedZones(data);
-        ScanMods(data);
+        if (!rootPresent[i])
+            continue;
+
+        if (!ScanUsermaps(dataRoots[i]) ||
+            !ScanSharedZones(dataRoots[i]) ||
+            !ScanMods(dataRoots[i]))
+            return false;
+    }
+
+    if (!ScanMovies() || g_scanFailed)
+        return false;
+    if (!BuildCustomMapsLua())
+    {
+        MarkScanFailure("custom map Lua catalog", FolderScanStatus::CapacityExceeded, 0);
+        return false;
+    }
+    if (!BuildMapsTableLua())
+    {
+        MarkScanFailure("ui_scripts/maptable.lua", FolderScanStatus::ReadFailed, 0);
+        return false;
+    }
+
+    // A drive can disappear after preflight. Do not commit a catalog that
+    // silently lost all entries from a root that was present at scan start.
+    for (size_t i = 0; i < kRootCount; ++i)
+    {
+        if (rootPresent[i] && !CheckDataRoot(dataRoots[i], true, nullptr))
+            return false;
     }
 
     g_modsLuaDirty.store(true);
+    return !g_scanFailed;
+}
 
-    ScanMovies();
-    BuildCustomMapsLua();
-    BuildMapsTableLua();
+static bool ScanAllInitial()
+{
+    if (ScanAll())
+    {
+        g_scanCandidateActive = false;
+        return true;
+    }
+
+    if (g_scanCandidateActive)
+        ReleaseCandidateMods();
+    g_scanCandidateActive = false;
+    g_packageCount = 0;
+    g_fileCount = 0;
+    g_movieCount = 0;
+    g_modCount = 0;
+    g_levelCommon = -1;
+    g_listedMaps = 0;
+    memset(g_mods, 0, sizeof(g_mods));
+    g_customMapsLua[0] = 0;
+    g_mapsTableLua[0] = 0;
+    g_modsLuaDirty.store(true);
+    return false;
 }
 
 static std::atomic<int> g_uninstallState{0};
@@ -6755,7 +7720,10 @@ void T7Maps_Install(uintptr_t base)
     sceKernelUnlink(k_chosenModFile);
     T7Log_Write("[Mods] starting with all mods disabled; select mods again from the menu");
 
-    ScanAll();
+    // Startup has no published catalog to preserve. Refreshes use the full
+    // snapshot transaction to retain the last known-good catalog.
+    if (!ScanAllInitial())
+        T7Log_Write("[Maps] initial catalog rejected; no partial entries published");
     InstallHooks(base);
 }
 
@@ -6767,12 +7735,25 @@ bool T7Maps_Refresh()
         return false;
 
     BeginListWrite();
-    ScanAll();
+    CatalogSnapshot* const previous = CaptureCatalog();
+    if (!previous)
+    {
+        EndListWrite();
+        T7Log_Write("[Maps] refresh skipped: could not reserve rollback memory");
+        return false;
+    }
+
+    const bool scanned = ScanAll();
+    if (scanned)
+        CommitCatalog(previous);
+    else
+        RestoreCatalog(previous);
     EndListWrite();
 
+    if (!scanned)
+        return false;
     if (g_packageCount || g_modCount)
         InstallHooks(g_base);
-
     return true;
 }
 
@@ -6864,6 +7845,7 @@ int T7Maps_UninstallResult(char* map, size_t mapSize, char* message, size_t mess
 
 int T7Maps_MapCount()
 {
+    T7Maps::ListReader reading;
     return T7Maps::g_buildMatched ? T7Maps::g_listedMaps : -1;
 }
 
@@ -6890,13 +7872,21 @@ bool T7Maps_ModPreviewFile(uint32_t key, char* path, size_t size)
 {
     using namespace T7Maps;
 
+    if (!path || !size)
+        return false;
+    path[0] = 0;
     ListReader reading;
 
     for (int i = 0; g_base && i < g_modCount; ++i)
     {
         if (g_mods[i].preview[0] && ModPictureKey(g_mods[i].name) == key)
         {
-            snprintf(path, size, "%s", g_mods[i].preview);
+            const int length = snprintf(path, size, "%s", g_mods[i].preview);
+            if (length < 0 || (size_t)length >= size)
+            {
+                path[0] = 0;
+                return false;
+            }
             return true;
         }
     }
@@ -6976,35 +7966,20 @@ bool T7Maps_MenusBroken()
         return false;
     }
 
-    char names[kMaxStack][kNameMax];
-    int count = 0;
-
-    for (int i = 0; i < g_chosenCount; ++i)
-    {
-        if (!EqualsNoCase(g_chosen[i], name))
-            snprintf(names[count++], kNameMax, "%s", g_chosen[i]);
-    }
-
-    if (!WriteChosenMods(names, count))
-        T7Log_Write("[Mods] the choice could not be saved to %s", k_chosenModFile);
-
-    g_chosenCount = count;
-
-    for (int i = 0; i < count; ++i)
-        snprintf(g_chosen[i], kNameMax, "%s", names[i]);
-
     const int found = FindMod(name);
-    snprintf(g_modNotice, sizeof(g_modNotice), "%s is off: its menus did not load on this console.",
+    snprintf(g_modNotice, sizeof(g_modNotice), "%s menus did not finish loading; selection was preserved.",
              found >= 0 ? g_mods[found].title : name);
 
-    T7Log_Write("[Mods] the menus did not build with %s loaded%s; it is unticked and unloads now", name,
+    // A missing main menu is not proof that the selected mod is the cause.
+    // Third-party frontends can throw while rebuilding and recover on a later
+    // state; deleting the user's complete stack here made recovery impossible
+    // and could strand a mod after a transient UI error. Keep the selection
+    // intact and leave an explicit manual-disable path instead.
+    T7Log_Write("[Mods] the menus did not build with %s loaded%s; preserving the selected stack", name,
                 IsDllMod(name) ? " (it loads T7Overcharged, a Windows DLL)" : "");
     Notify("BO3 Customs\n%s", g_modNotice);
-
     g_reloadHeld = false;
-    g_modsLuaDirty.store(true);
-    g_applyWanted.store(true);
-    return true;
+    return false;
 }
 
 void T7Maps_FrameWork()
@@ -7013,6 +7988,20 @@ void T7Maps_FrameWork()
 
     if (!g_base)
         return;
+
+    if (g_frontendApplyPending && sceKernelGetProcessTime() - g_frontendApplySince > kModLoadWaitUs)
+    {
+        g_frontendApplyPending = false;
+        g_applyWanted.store(false);
+        T7Log_Write("[Mods] frontend handoff timed out; loaded zones stay intact, restart BO3 to apply the selection");
+        return;
+    }
+
+    if (g_frontendApplyLoading && !g_reloadCheck && !AnyZoneLoading())
+    {
+        g_frontendApplyLoading = false;
+        T7Log_Write("[Mods] frontend handoff completed without additional mod zones");
+    }
 
 #ifdef _DEBUG
     g_comFrames.fetch_add(1, std::memory_order_relaxed);
@@ -7024,7 +8013,12 @@ void T7Maps_FrameWork()
         g_unshownCount = 0;
     }
 
-    if (g_applyWanted.exchange(false))
+    // Do not consume a mod selection while gameplay is still active or the
+    // required loader hooks are unavailable. The request belongs to the next
+    // safe frontend frame, not a one-shot attempt that silently disappears.
+    if (g_applyWanted.load(std::memory_order_acquire) && !g_inLevel &&
+        g_loadOriginal && ModHooksReady() &&
+        g_applyWanted.exchange(false, std::memory_order_acq_rel))
         ApplyModsNow();
     else if (g_prefetchWanted.exchange(false))
         PrefetchMods();
@@ -7066,6 +8060,7 @@ void T7Maps_FrameWork()
         return;
     }
 
+    const bool frontendApplied = g_frontendApplyLoading;
     const bool forced = g_reloadForced;
     bool ui = forced;
 
@@ -7080,7 +8075,14 @@ void T7Maps_FrameWork()
 
     g_reloadCheck = false;
     g_reloadForced = false;
+    g_frontendApplyLoading = false;
     SetRefreshOnClose(false);
+
+    if (frontendApplied)
+    {
+        T7Log_Write("[Mods] queued mod zones are ready; the new frontend owns their UI assets");
+        return;
+    }
 
     if (!ui)
     {
@@ -7152,9 +8154,14 @@ int T7Maps_SelectMod(const char* list, char* message, size_t size)
 {
     using namespace T7Maps;
 
-    if (!g_buildMatched || !g_base || !ModHooksReady())
+    const bool off = !list || !list[0] || strcmp(list, "!off") == 0;
+    // Deselecting mods must remain possible even if the optional load hooks
+    // are unavailable. That records the user's off choice without touching
+    // loaded assets; the engine can retire them at a safe transition.
+    if ((!g_buildMatched || !g_base || !ModHooksReady()) && !off)
     {
-        snprintf(message, size, "Mods need the PS4 1.33 game.");
+        if (message && size)
+            snprintf(message, size, "Mods need the PS4 1.33 game.");
         return -1;
     }
 
@@ -7162,7 +8169,6 @@ int T7Maps_SelectMod(const char* list, char* message, size_t size)
     int count = 0;
     bool missing = false;
     bool trimmed = false;
-    const bool off = !list || !list[0] || strcmp(list, "!off") == 0;
 
     for (const char* at = off ? "" : list; *at;)
     {
@@ -7172,8 +8178,16 @@ int T7Maps_SelectMod(const char* list, char* message, size_t size)
             ++end;
 
         const size_t length = (size_t)(end - at);
+        // Never turn an overlong name into a different installed mod by
+        // truncating it to the native name buffer's prefix.
+        if (length >= kNameMax)
+        {
+            missing = true;
+            at = *end ? end + 1 : end;
+            continue;
+        }
         char name[kNameMax];
-        snprintf(name, sizeof(name), "%.*s", (int)(length < sizeof(name) ? length : sizeof(name) - 1), at);
+        snprintf(name, sizeof(name), "%.*s", (int)length, at);
         const int index = name[0] ? FindMod(name) : -1;
         bool duplicate = false;
 
@@ -7238,7 +8252,7 @@ int T7Maps_SelectMod(const char* list, char* message, size_t size)
     for (int i = 0; extends && i < g_loadedCount; ++i)
         extends = EqualsNoCase(g_loaded[i], names[i]);
 
-    if (!extends || g_inLevel)
+    if (!extends || g_inLevel || g_sessionModCount < 0)
     {
         snprintf(message, size, "Your mod changes apply %s.%s", ModChangesApply(), note);
         return 3;
@@ -7274,7 +8288,10 @@ const char* T7Maps_ModFilesLua()
     size_t used = 0;
 
     out[0] = 0;
-    Append(out, size, &used, "if rawget(_G, \"BO3CustomsModFiles\") ~= nil then return end\nrawset(_G, \"BO3CustomsModFiles\", {\n");
+    const uint32_t revision = g_modFilesRevision.load(std::memory_order_relaxed);
+    char header[256];
+    snprintf(header, sizeof(header), "if rawget(_G, \"BO3CustomsModFilesRevision\") == %u then return end\nrawset(_G, \"BO3CustomsModFilesRevision\", %u)\nrawset(_G, \"BO3CustomsModFiles\", {\n", revision, revision);
+    Append(out, size, &used, header);
     AppendModFiles(out, size, &used);
     Append(out, size, &used, "})\n");
     return out;
@@ -7287,12 +8304,24 @@ bool T7Maps_ModsChanged()
 
 int T7Maps_ModCount()
 {
+    T7Maps::ListReader reading;
     return T7Maps::g_buildMatched ? T7Maps::g_modCount : 0;
 }
 
 bool T7Maps_UsingMods()
 {
     return T7Maps::g_loadedCount > 0 || T7Maps::g_usermapLevel.load(std::memory_order_relaxed);
+}
+
+bool T7Maps_NeedsLuaRetention(const char* name)
+{
+    return T7Maps::g_modLuaOwnership.MayContain(name);
+}
+
+bool T7Maps_UiTransitionBusy()
+{
+    using namespace T7Maps;
+    return g_base && (g_frontendApplyPending || g_frontendApplying || g_frontendApplyLoading || AnyZoneLoading());
 }
 
 static_assert(T7Maps::kNameMax == kT7ShareName, "shared names use the map name size");
@@ -7380,6 +8409,7 @@ void T7Maps_SetSessionMods(const char (*names)[kT7ShareName], int count)
             T7Log_Write("[Mods] left the host's lobby: your own ticked mods apply again");
 
         g_sessionModCount = -1;
+        g_modsLuaDirty.store(true);
         return;
     }
 
@@ -7389,7 +8419,32 @@ void T7Maps_SetSessionMods(const char (*names)[kT7ShareName], int count)
         snprintf(g_sessionMods[kept++], kNameMax, "%s", names[i]);
 
     g_sessionModCount = kept;
+    g_modsLuaDirty.store(true);
     T7Log_Write("[Mods] this lobby loads the host's %d mod(s) in place of your %d ticked", kept, g_chosenCount);
+}
+
+bool T7Maps_SessionModsReady()
+{
+    using namespace T7Maps;
+
+    if (!g_base || g_sessionModCount < 0 || g_loadedCount != g_sessionModCount || AnyZoneLoading())
+        return false;
+
+    if (g_sessionModCount == 0)
+        return true;
+
+    const int mode = LoadedModeCommon();
+    if (mode < 1 || mode != SessionModeCommon() || g_stackCount != g_sessionModCount)
+        return false;
+
+    for (int i = 0; i < g_sessionModCount; ++i)
+    {
+        if (!EqualsNoCase(g_loaded[i], g_sessionMods[i]) ||
+            !EqualsNoCase(g_stack[i].mod.name, g_sessionMods[i]) || !StackModReady(i, mode))
+            return false;
+    }
+
+    return true;
 }
 
 bool T7Maps_ShareMap(const char* map, char* root, size_t size)

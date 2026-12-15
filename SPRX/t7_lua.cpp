@@ -4,6 +4,7 @@
 #include "t7_config.hpp"
 #include "t7_share_lua.hpp"
 #include "t7_lua_files.hpp"
+#include "t7_lua_failure.hpp"
 #include <system_service.h>
 
 #include <atomic>
@@ -969,8 +970,11 @@ static const char k_isPcLua[] =
     "    local engine = rawget(G, 'Engine')\n"
     "    local cod = rawget(G, 'CoD')\n"
     "    if engine == nil or engine.GetCurrentMap == nil or type(cod) ~= 'table' then return end\n"
-    "    if rawget(G, 'BO3CustomsIsPCWas') == nil then rawset(G, 'BO3CustomsIsPCWas', { was = cod.isPC }) end\n"
     "    local saved = rawget(G, 'BO3CustomsIsPCWas')\n"
+    "    if type(saved) ~= 'table' or saved.owner ~= cod then\n"
+    "      saved = { owner = cod, was = rawget(cod, 'isPC') }\n"
+    "      rawset(G, 'BO3CustomsIsPCWas', saved)\n"
+    "    end\n"
     "    local inMap = tostring(engine.GetCurrentMap()) ~= 'core_frontend'\n"
     "    local pre = rawget(G, 'BO3CustomsPreGame') or 0\n"
     "    local block = rawget(G, 'BO3CustomsBlocking') or 0\n"
@@ -1107,12 +1111,51 @@ static const char k_zombieSeedLua[] =
     "if zombie.ZM_SUPPORT_BOARDS == nil then zombie.ZM_SUPPORT_BOARDS = { 'white' } end\n"
     "if zombie.ZM_SUPPORT_BOARDS_INDEX == nil then zombie.ZM_SUPPORT_BOARDS_INDEX = 1 end\n";
 
+static const char k_lobbyTargetLua[] =
+    "local G = _G\n"
+    "local function inner(t)\n"
+    "  if type(t) ~= 'table' then return nil end\n"
+    "  local original = rawget(t, '_originalTable')\n"
+    "  return type(original) == 'table' and original or t\n"
+    "end\n"
+    "  local data = inner(rawget(G, 'LobbyData'))\n"
+    "  if data == nil then return end\n"
+    "  local targets = inner(rawget(data, 'UITargets'))\n"
+    "  if type(targets) ~= 'table' or rawget(targets, 'UI_MPLOBBYONLINEMODGAME') ~= nil then return end\n"
+    "  local custom = rawget(targets, 'UI_MPLOBBYONLINECUSTOMGAME')\n"
+    "  if type(custom) ~= 'table' then return end\n"
+    "  local target = {}\n"
+    "  for key, value in pairs(custom) do target[key] = value end\n"
+    "  target.id = 320\n"
+    "  target.name = 'MPLobbyOnlineModGame'\n"
+    "  target.title = 'MENU_CUSTOMGAMES_CAPS'\n"
+    "  target.kicker = ''\n"
+    "  target.room = 'mp_custom'\n"
+    "  rawset(targets, 'UI_MPLOBBYONLINEMODGAME', target)\n";
+
 static const char k_lobbyParityLua[] =
     "local G = _G\n"
     "if rawget(G, 'BO3CustomsLobbyParity') ~= nil then return end\n"
     "local original = rawget(G, 'require')\n"
     "if type(original) ~= 'function' then return end\n"
     "rawset(G, 'BO3CustomsLobbyParity', true)\n"
+    "local routedLog = {}\n"
+    "local function mapKey(value)\n"
+    "  if type(value) ~= 'string' then return nil end\n"
+    "  value = string.gsub(value, '%^[0-9]', '')\n"
+    "  value = string.lower(value)\n"
+    "  value = string.gsub(value, '[%c%s%p]+', '')\n"
+    "  return value ~= '' and value or nil\n"
+    "end\n"
+    "local function routeLog(from, to, reason)\n"
+    "  local key = tostring(from) .. '>' .. tostring(to)\n"
+    "  if routedLog[key] then return end\n"
+    "  routedLog[key] = true\n"
+    "  local lobby = rawget(G, 'BO3CustomsLobbyMaps')\n"
+    "  if type(lobby) == 'table' and type(lobby.trace) == 'function' then\n"
+    "    pcall(lobby.trace, 'map route ' .. tostring(from) .. ' -> ' .. tostring(to) .. ' (' .. tostring(reason) .. ')')\n"
+    "  end\n"
+    "end\n"
     "local function inner(t)\n"
     "  if type(t) ~= 'table' then return nil end\n"
     "  local original = rawget(t, '_originalTable')\n"
@@ -1167,15 +1210,14 @@ static const char k_lobbyParityLua[] =
     "  HandleSteamClientPasswordComplete = nothing,\n"
     "  GetSteamServerPasswordModel = nothing\n"
     "}\n"
-    "local utilsDone = false\n"
+    "local utilsDone = setmetatable({}, { __mode = 'k' })\n"
     "local function patchUtils()\n"
-    "  if utilsDone then return end\n"
     "  local lu = inner(rawget(G, 'LuaUtils'))\n"
-    "  if lu == nil then return end\n"
+    "  if lu == nil or utilsDone[lu] then return end\n"
     "  for name, fn in pairs(utils) do\n"
-    "    if rawget(lu, name) == nil then rawset(lu, name, fn) end\n"
+    "    if lu[name] == nil then rawset(lu, name, fn) end\n"
     "  end\n"
-    "  utilsDone = true\n"
+    "  utilsDone[lu] = true\n"
     "end\n"
     "local pcChildren = {\n"
     "  buttonprompt = { 'keyshortcut' },\n"
@@ -1210,6 +1252,10 @@ static const char k_lobbyParityLua[] =
     "  WeaponPreviewPane = { 'XCamMouseControl' },\n"
     "  XpBarContainer = { 'starterPackXPNotice' },\n"
     "}\n"
+    "local pcChildClasses = {\n"
+    "  fe_FooterContainer = { 'StarterPackWatermark' },\n"
+    "  fe_FooterContainer_NOTLobby = { 'StarterPackWatermark' }\n"
+    "}\n"
     "local aliases = {}\n"
     "local rebuild = {}\n"
     "rebuild.matchSettingsInfo = function(element, menu, controller)\n"
@@ -1222,6 +1268,11 @@ static const char k_lobbyParityLua[] =
     "    return\n"
     "  end\n"
     "  local box = boxClass.new(menu, controller)\n"
+    "  if box == nil then return end\n"
+    "  if box.textBox == nil then\n"
+    "    if type(box.close) == 'function' then pcall(box.close, box) end\n"
+    "    return\n"
+    "  end\n"
     "  box:setLeftRight(true, false, 4, 465)\n"
     "  box:setTopBottom(true, false, 383, 563)\n"
     "  box.textBox:setTTF('fonts/RefrigeratorDeluxe-Regular.ttf')\n"
@@ -1251,13 +1302,41 @@ static const char k_lobbyParityLua[] =
     "end\n"
     "local function patchWidgets()\n"
     "  local cod = rawget(G, 'CoD')\n"
-    "  if type(cod) ~= 'table' or rawget(G, 'LUI') == nil then return end\n"
+    "  local lui = rawget(G, 'LUI')\n"
+    "  if type(cod) ~= 'table' or type(lui) ~= 'table' or type(rawget(lui, 'UIElement')) ~= 'table' then return end\n"
     "  for name, kids in pairs(pcChildren) do\n"
     "    local widget = rawget(cod, name)\n"
     "    local make = type(widget) == 'table' and rawget(widget, 'new') or nil\n"
     "    if type(make) == 'function' and wrapped[name] ~= make then\n"
+    "      local requiredClasses = pcChildClasses[name]\n"
+    "      if requiredClasses ~= nil then\n"
+    "        for i = 1, #requiredClasses do\n"
+    "          local childClassName = requiredClasses[i]\n"
+    "          if cod[childClassName] == nil then\n"
+    "            local fallback = {}\n"
+    "            fallback.new = function(...)\n"
+    "              local element = lui.UIElement.new()\n"
+    "              if element ~= nil then\n"
+    "                pcall(element.setClass, element, fallback)\n"
+    "                element.id = childClassName\n"
+    "              end\n"
+    "              return element\n"
+    "            end\n"
+    "            rawset(cod, childClassName, fallback)\n"
+    "          end\n"
+    "        end\n"
+    "      end\n"
     "      local built = function(...)\n"
-    "        local element = make(...)\n"
+    "        local args, argc = {...}, select('#', ...)\n"
+    "        local ok, element = xpcall(function() return make(unpack(args, 1, argc)) end, function(err)\n"
+    "          local message = 'CoD.' .. tostring(name) .. '.new: ' .. tostring(err)\n"
+    "          local dbg = rawget(G, 'debug')\n"
+    "          if type(dbg) == 'table' and type(dbg.traceback) == 'function' then\n"
+    "            return dbg.traceback(message, 2)\n"
+    "          end\n"
+    "          return message\n"
+    "        end)\n"
+    "        if not ok then error(element, 0) end\n"
     "        if element ~= nil then\n"
     "          if rebuild[name] ~= nil then pcall(rebuild[name], element, ...) end\n"
     "          local alias = aliases[name]\n"
@@ -1293,15 +1372,16 @@ static const char k_lobbyParityLua[] =
     "  if type(lui) ~= 'table' then return end\n"
     "  for class, names in pairs(native) do\n"
     "    local cls = rawget(lui, class)\n"
-    "    if not nativeDone[class] and type(cls) == 'table' and type(rawget(cls, 'new')) == 'function' then\n"
-    "      nativeDone[class] = true\n"
+    "    if nativeDone[class] ~= cls and type(cls) == 'table' and type(rawget(cls, 'new')) == 'function' then\n"
     "      local ok, probe = pcall(cls.new)\n"
     "      if ok and probe ~= nil then\n"
+    "        nativeDone[class] = cls\n"
     "        for i = 1, #names do\n"
     "          local name = names[i]\n"
     "          local found, fn = pcall(function() return probe[name] end)\n"
     "          if found and type(fn) == 'function' and rawget(cls, name) == nil then rawset(cls, name, fn) end\n"
     "        end\n"
+    "        if type(probe.close) == 'function' then pcall(probe.close, probe) end\n"
     "      end\n"
     "    end\n"
     "  end\n"
@@ -1309,26 +1389,82 @@ static const char k_lobbyParityLua[] =
     "local watched = {}\n"
     "local function patchWatch()\n"
     "  local engine = rawget(G, 'Engine')\n"
-    "  if type(engine) == 'table' and not watched.maps then\n"
-    "    watched.maps = true\n"
-    "    local function internal(name)\n"
-    "      if type(name) ~= 'string' or not string.find(name, '^%d+$') then return name end\n"
-    "      local maps = rawget(G, 'BO3CustomMaps')\n"
-    "      if type(maps) == 'table' then\n"
-    "        for i = 1, #maps do\n"
-    "          if maps[i].ugc == name then return maps[i].id end\n"
+    "  if type(engine) ~= 'table' then return end\n"
+    "  local function internal(name)\n"
+    "    if type(name) == 'number' then name = tostring(math.floor(name)) end\n"
+    "    if type(name) ~= 'string' or not string.find(name, '^%d+$') then return name end\n"
+    "    local maps = rawget(G, 'BO3CustomMaps')\n"
+    "    if type(maps) == 'table' then\n"
+    "      for i = 1, #maps do\n"
+    "        local entry = maps[i]\n"
+    "        if type(entry) == 'table' and type(entry.id) == 'string' and\n"
+    "          (tostring(entry.ugc or entry.publisherId or entry.publisherID or entry.workshopId or '') == name) then\n"
+    "          routeLog(name, entry.id, 'workshop id')\n"
+    "          return entry.id\n"
     "        end\n"
     "      end\n"
-    "      return name\n"
-    "    end\n"
-    "    for _, key in ipairs({ 'GameLobbySetMap', 'IsMapValid' }) do\n"
-    "      local original = engine[key]\n"
-    "      if type(original) == 'function' then\n"
-    "        rawset(engine, key, function(map, ...)\n"
-    "          return original(internal(map), ...)\n"
-    "        end)\n"
+    "      local cod = rawget(G, 'CoD')\n"
+    "      local tableOfMaps = type(cod) == 'table' and rawget(cod, 'mapsTable') or nil\n"
+    "      local row = type(tableOfMaps) == 'table' and (tableOfMaps[name] or tableOfMaps[tonumber(name)]) or nil\n"
+    "      if type(row) == 'table' then\n"
+    "        local rowKeys = {}\n"
+    "        for _, value in pairs({ row.mapName, row.mapNameCaps, row.mapname, row.name, row.title, row.displayName }) do\n"
+    "          local key = mapKey(value)\n"
+    "          if key ~= nil then rowKeys[key] = true end\n"
+    "        end\n"
+    "        local match, ambiguous = nil, false\n"
+    "        for i = 1, #maps do\n"
+    "          local entry = maps[i]\n"
+    "          if type(entry) == 'table' and type(entry.id) == 'string' then\n"
+    "            local same = false\n"
+    "            for _, value in pairs({ entry.id, entry.name, entry.title }) do\n"
+    "              local key = mapKey(value)\n"
+    "              if key ~= nil and rowKeys[key] then\n"
+    "                same = true\n"
+    "                break\n"
+    "              end\n"
+    "            end\n"
+    "            if same then\n"
+    "              if match ~= nil and match ~= entry.id then\n"
+    "                ambiguous = true\n"
+    "                break\n"
+    "              end\n"
+    "              match = entry.id\n"
+    "            end\n"
+    "          end\n"
+    "        end\n"
+    "        if match ~= nil and not ambiguous then\n"
+    "          routeLog(name, match, 'normalized title')\n"
+    "          return match\n"
+    "        end\n"
+    "        routeLog(name, name, ambiguous and 'ambiguous title left unchanged' or 'no installed map match')\n"
+    "      else\n"
+    "        routeLog(name, name, 'map table row unavailable')\n"
     "      end\n"
     "    end\n"
+    "    return name\n"
+    "  end\n"
+    "  local valid = engine.IsMapValid\n"
+    "  if type(valid) == 'function' and valid ~= watched.validWrapper then\n"
+    "    local wrapper = function(map, ...) return valid(internal(map), ...) end\n"
+    "    watched.validOriginal, watched.validWrapper = valid, wrapper\n"
+    "    rawset(engine, 'IsMapValid', wrapper)\n"
+    "  end\n"
+    "  local lobbySet = engine.GameLobbySetMap\n"
+    "  if type(lobbySet) == 'function' and lobbySet ~= watched.lobbySetWrapper then\n"
+    "    local wrapper = function(controller, map, ...)\n"
+    "      return lobbySet(controller, internal(map), ...)\n"
+    "    end\n"
+    "    watched.lobbySetOriginal, watched.lobbySetWrapper = lobbySet, wrapper\n"
+    "    rawset(engine, 'GameLobbySetMap', wrapper)\n"
+    "  end\n"
+    "  local setMap = rawget(G, 'SetMap')\n"
+    "  if type(setMap) == 'function' and setMap ~= watched.setMapWrapper then\n"
+    "    local wrapper = function(controller, map, ...)\n"
+    "      return setMap(controller, internal(map), ...)\n"
+    "    end\n"
+    "    watched.setMapOriginal, watched.setMapWrapper = setMap, wrapper\n"
+    "    rawset(G, 'SetMap', wrapper)\n"
     "  end\n"
     "end\n"
     "local function patch()\n"
@@ -1359,7 +1495,8 @@ static const char k_lobbyParityLua[] =
     "rawset(G, 'require', function(name, ...)\n"
     "  pcall(patch)\n"
     "  local cod = rawget(G, 'CoD')\n"
-    "  local was = type(cod) == 'table' and rawget(cod, 'isPC') or nil\n"
+    "  local was\n"
+    "  if type(cod) == 'table' then was = rawget(cod, 'isPC') end\n"
     "  local function note(text)\n"
     "    local tabs = rawget(G, 'BO3CustomsMapTabs')\n"
     "    if type(tabs) == 'table' and type(tabs.logs) == 'table' then tabs.logs[#tabs.logs + 1] = text end\n"
@@ -1375,10 +1512,11 @@ static const char k_lobbyParityLua[] =
     "    pcall(patch)\n"
     "    return result\n"
     "  end\n"
+    "  local previousScope = rawget(G, 'BO3CustomsPCScope')\n"
     "  rawset(cod, 'isPC', true)\n"
     "  rawset(G, 'BO3CustomsPCScope', true)\n"
     "  local ok, result = pcall(original, name, ...)\n"
-    "  rawset(G, 'BO3CustomsPCScope', nil)\n"
+    "  rawset(G, 'BO3CustomsPCScope', previousScope)\n"
     "  rawset(cod, 'isPC', was)\n"
     "  note('mod file ' .. name .. ' loaded as on PC' .. (ok and '' or (': ' .. tostring(result))))\n"
     "  pcall(patch)\n"
@@ -2172,6 +2310,164 @@ struct RawFileAsset
     const char* buffer;
 };
 
+struct RetainedLuaFile
+{
+    RetainedLuaFile* next;
+    RawFileAsset asset;
+    uint64_t hash;
+};
+
+constexpr size_t kRetainedLuaBudget = 32u * 1024u * 1024u;
+constexpr size_t kRetainedLuaFileMax = 8u * 1024u * 1024u;
+constexpr uint32_t kRetainedLuaFileCountMax = 4096;
+static RetainedLuaFile* g_retainedLua = nullptr;
+static std::atomic_flag g_retainedLuaLock = ATOMIC_FLAG_INIT;
+static std::atomic<size_t> g_retainedLuaBytes{0};
+static std::atomic<uint32_t> g_retainedLuaCount{0};
+static std::atomic<uint32_t> g_retainedLuaFailures{0};
+
+struct RetainedLuaBlock
+{
+    RetainedLuaBlock* next;
+    size_t size;
+    size_t used;
+};
+
+static RetainedLuaBlock* g_retainedLuaBlocks = nullptr;
+static std::atomic<size_t> g_retainedLuaMapped{0};
+static std::atomic<int32_t> g_retainedLuaMapError{0};
+static std::atomic<size_t> g_retainedLuaMapRequest{0};
+
+// Caller owns g_retainedLuaLock. Keep bytecode out of the libc heap used to
+// load companion scripts, PNGs and other transient frontend data.
+static void* AllocateRetainedLua(size_t bytes)
+{
+    bytes = (bytes + 15) & ~(size_t)15;
+    RetainedLuaBlock* block = g_retainedLuaBlocks;
+    if (!block || bytes > block->size - block->used)
+    {
+        const size_t header = (sizeof(RetainedLuaBlock) + 15) & ~(size_t)15;
+        const size_t required = (header + bytes + 0x3FFF) & ~(size_t)0x3FFF;
+        const size_t mapped = g_retainedLuaMapped.load(std::memory_order_relaxed);
+        if (mapped > kRetainedLuaBudget || required > kRetainedLuaBudget - mapped)
+            return nullptr;
+        size_t size = required < 256u * 1024u ? 256u * 1024u : required;
+        if (size > kRetainedLuaBudget - mapped)
+            size = required;
+        void* memory = nullptr;
+        const int32_t mappedResult = sceKernelMmap(0, size, 1 | 2, 0x1000 | 0x2, -1, 0, &memory);
+        g_retainedLuaMapError.store(mappedResult, std::memory_order_relaxed);
+        g_retainedLuaMapRequest.store(size, std::memory_order_relaxed);
+        if (mappedResult < 0 || !memory) return nullptr;
+        block = (RetainedLuaBlock*)memory;
+        block->next = g_retainedLuaBlocks;
+        block->size = size;
+        block->used = header;
+        g_retainedLuaBlocks = block;
+        g_retainedLuaMapped.store(mapped + size, std::memory_order_release);
+    }
+    void* const memory = (char*)block + block->used;
+    block->used += bytes;
+    return memory;
+}
+
+static uint64_t RetainLuaFailure(const char* name, uint64_t original, const char* reason)
+{
+    (void)original;
+    static const RawFileAsset rejected = { "(unavailable UI module)", (int32_t)sizeof(kLuaRetentionFailure), 0,
+                                          (const char*)kLuaRetentionFailure };
+    const uint32_t count = g_retainedLuaFailures.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 4 || (count & (count - 1)) == 0)
+        T7Log_Write("[Lua] rejected %s before loading borrowed bytecode: %s (%u failures, %llu mapped bytes); mod removal remains available",
+                    name, reason, count, (unsigned long long)g_retainedLuaMapped.load(std::memory_order_relaxed));
+    if (count <= 4 && strcmp(reason, "dedicated bytecode arena allocation failed") == 0)
+        T7Log_Write("[Lua] retention mapping request=%llu result=0x%X",
+                    (unsigned long long)g_retainedLuaMapRequest.load(std::memory_order_relaxed),
+                    (unsigned)g_retainedLuaMapError.load(std::memory_order_relaxed));
+    return (uint64_t)&rejected;
+}
+
+static uint64_t RetainModLua(const char* name, uint64_t original)
+{
+    if (!name)
+        return RetainLuaFailure("(null)", original, "null Lua asset name");
+    if (!original || !RangeReadable(original, sizeof(RawFileAsset)))
+        return RetainLuaFailure(name, original, "unreadable rawfile header");
+    const RawFileAsset& raw = *(const RawFileAsset*)original;
+    if (raw.length >= 0 && raw.length < 4)
+        return original;
+    if (raw.length < 0)
+        return RetainLuaFailure(name, original, "negative Lua chunk length");
+    if (!raw.buffer || !RangeReadable((uintptr_t)raw.buffer, 4))
+        return RetainLuaFailure(name, original, "unreadable Lua buffer");
+    // HKS can retain shared bytecode references after require returns. Source
+    // text is compiled into VM-owned objects and does not need this lifetime.
+    if (memcmp(raw.buffer, "\x1bLua", 4) != 0)
+        return original;
+    const size_t length = (size_t)raw.length;
+    size_t nameLength = 0;
+    while (nameLength < 192 && name[nameLength])
+        ++nameLength;
+    if (nameLength == 192)
+        return RetainLuaFailure(name, original, "unterminated Lua asset name");
+    if (length > kRetainedLuaFileMax)
+        return RetainLuaFailure(name, original, "Lua chunk exceeds retention limit");
+    if (!RangeReadable((uintptr_t)raw.buffer, length))
+        return RetainLuaFailure(name, original, "unreadable Lua chunk range");
+
+    uint64_t hash = 14695981039346656037ull;
+    for (size_t i = 0; i < length; ++i)
+        hash = (hash ^ (uint8_t)raw.buffer[i]) * 1099511628211ull;
+
+    while (g_retainedLuaLock.test_and_set(std::memory_order_acquire))
+        sceKernelUsleep(50);
+    struct Unlock
+    {
+        ~Unlock() { g_retainedLuaLock.clear(std::memory_order_release); }
+    } unlock;
+
+    // Each asset name needs its own stable RawFileAsset, but byte-identical
+    // HKS chunks can share immutable storage across different names. Keeping
+    // the headers distinct preserves native asset lookup and stock-file fallback.
+    const char* sharedBody = nullptr;
+    for (RetainedLuaFile* file = g_retainedLua; file; file = file->next)
+    {
+        if (file->hash != hash || file->asset.length != raw.length ||
+            memcmp(file->asset.buffer, raw.buffer, length) != 0)
+            continue;
+        if (strcmp(file->asset.name, name) == 0)
+            return (uint64_t)&file->asset;
+        sharedBody = file->asset.buffer;
+    }
+
+    const size_t bytes = sizeof(RetainedLuaFile) + nameLength + 1 + (sharedBody ? 0 : 15 + length + 1);
+    const size_t used = g_retainedLuaBytes.load(std::memory_order_relaxed);
+    if (g_retainedLuaCount.load(std::memory_order_relaxed) >= kRetainedLuaFileCountMax ||
+        used > kRetainedLuaBudget || bytes > kRetainedLuaBudget - used)
+        return RetainLuaFailure(name, original, "retained bytecode budget reached");
+    RetainedLuaFile* const file = (RetainedLuaFile*)AllocateRetainedLua(bytes);
+    if (!file)
+        return RetainLuaFailure(name, original, "dedicated bytecode arena allocation failed");
+    char* const stableName = (char*)(file + 1);
+    memcpy(stableName, name, nameLength + 1);
+    const char* body = sharedBody;
+    if (!body)
+    {
+        char* const ownedBody = (char*)(((uintptr_t)(stableName + nameLength + 1) + 15) & ~(uintptr_t)15);
+        memcpy(ownedBody, raw.buffer, length);
+        ownedBody[length] = 0;
+        body = ownedBody;
+    }
+    file->asset = { stableName, raw.length, raw.padding, body };
+    file->hash = hash;
+    file->next = g_retainedLua;
+    g_retainedLua = file;
+    g_retainedLuaBytes.store(used + bytes, std::memory_order_release);
+    g_retainedLuaCount.fetch_add(1, std::memory_order_relaxed);
+    // Keep old versions for cached closures; only the process owns their lifetime.
+    return (uint64_t)&file->asset;
+}
+
 static const char* const k_graphicsDvars[] = { "r_vsync",
                                                "com_maxfps",
                                                "cg_drawFPS",
@@ -2692,8 +2988,11 @@ static const RawFileAsset* LuiExtraFor(const char* name)
     if (name[n] || strstr(lower, ".."))
         return nullptr;
 
-    while (g_luiExtraLock.exchange(true, std::memory_order_acquire))
-        sceKernelUsleep(50);
+    // Asset lookup may run on a loader worker. Never wait indefinitely for
+    // another worker doing filesystem I/O under this cache lock: contention
+    // falls through to the native missing-asset result and a later lookup can retry.
+    if (g_luiExtraLock.exchange(true, std::memory_order_acquire))
+        return nullptr;
 
     const RawFileAsset* served = nullptr;
     bool known = false;
@@ -2737,24 +3036,73 @@ static const RawFileAsset* LuiExtraFor(const char* name)
     return served;
 }
 
+static bool CopyAssetName(uint64_t address, char* destination, size_t capacity, size_t* length)
+{
+    if (length)
+        *length = 0;
+
+    if (!address || address > (uint64_t)UINTPTR_MAX || !destination || capacity < 2)
+        return false;
+
+    destination[0] = 0;
+    size_t copied = 0;
+
+    // Validate small contiguous chunks before reading them. If a chunk crosses
+    // an unreadable mapping boundary, halve it until the readable prefix is
+    // established. This permits a short valid name at a page edge without
+    // probing bytes beyond its terminator.
+    while (copied < capacity)
+    {
+        const uintptr_t base = (uintptr_t)address;
+        if (base > UINTPTR_MAX - copied)
+            return false;
+
+        size_t chunk = capacity - copied;
+        if (chunk > 16)
+            chunk = 16;
+
+        size_t checked = chunk;
+        while (checked && !RangeReadable(base + copied, checked))
+            checked >>= 1;
+
+        if (!checked)
+            return false;
+
+        const char* const text = (const char*)(base + copied);
+        for (size_t i = 0; i < checked; ++i)
+        {
+            const char value = text[i];
+            if (!value)
+            {
+                destination[copied + i] = 0;
+                if (length)
+                    *length = copied + i;
+                return true;
+            }
+            destination[copied + i] = value;
+        }
+
+        copied += checked;
+    }
+
+    destination[capacity - 1] = 0;
+    return false;
+}
+
 static uint64_t FindXAsset(uint64_t type, uint64_t name, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
                            double x0, double x1, double x2, double x3, double x4, double x5, double x6, double x7)
 {
-    char asset[192];
+    char asset[192] = {};
     bool lua = false;
+    bool haveAssetName = false;
+    size_t assetLength = 0;
 
-    if ((int32_t)type == kRawFileType && name != 0 && RangeReadable(name, 16))
+    if ((int32_t)type == kRawFileType && name != 0)
     {
-        const char* const text = (const char*)name;
-        size_t length = 0;
+        haveAssetName = CopyAssetName(name, asset, sizeof(asset), &assetLength);
 
-        while (length < sizeof(asset) - 1 && text[length] != 0)
-            ++length;
-
-        if (length > 4 && memcmp(text + length - 4, ".lua", 4) == 0)
+        if (haveAssetName && assetLength > 4 && memcmp(asset + assetLength - 4, ".lua", 4) == 0)
         {
-            memcpy(asset, text, length);
-            asset[length] = 0;
             lua = true;
             T7Log_LuiFile(asset);
 
@@ -2766,7 +3114,7 @@ static uint64_t FindXAsset(uint64_t type, uint64_t name, uint64_t a3, uint64_t a
         }
     }
 
-    const uint64_t result =
+    uint64_t result =
         ((Passthrough_t)g_findAssetOriginal)(type, name, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
 
     if (!result && (int32_t)type == kRawFileType && name != 0 &&
@@ -2778,7 +3126,7 @@ static uint64_t FindXAsset(uint64_t type, uint64_t name, uint64_t a3, uint64_t a
         blank.length = 0;
         blank.padding = 0;
         blank.buffer = empty;
-        T7Log_Write("[Cmd] exec of a missing file \"%s\" does nothing, as on PC", RangeReadable(name, 4) ? (const char*)name : "?");
+        T7Log_Write("[Cmd] exec of a missing file \"%s\" does nothing, as on PC", haveAssetName ? asset : "?");
         return (uint64_t)&blank;
     }
 
@@ -2791,6 +3139,9 @@ static uint64_t FindXAsset(uint64_t type, uint64_t name, uint64_t a3, uint64_t a
         }
     }
 
+    if (lua && !LuaMissing(result) && T7Maps_UsingMods() && T7Maps_NeedsLuaRetention(asset))
+        result = RetainModLua(asset, result);
+
     if (lua)
         T7Log_LuiBuffer(asset, (uintptr_t)result);
 
@@ -2798,6 +3149,13 @@ static uint64_t FindXAsset(uint64_t type, uint64_t name, uint64_t a3, uint64_t a
 }
 
 static void AddPcUtil();
+static std::atomic<bool> g_menuInitPending{false};
+static std::atomic<uintptr_t> g_completedMainState{0};
+static std::atomic<uint32_t> g_frontendGeneration{0};
+// Once the stock/mod frontend probe reports a broken menu graph, do not keep
+// injecting compatibility scripts into the same failed Lua state. A later
+// frontend generation clears this latch and gets a clean retry.
+static std::atomic<bool> g_frontendInjectionBlocked{false};
 
 static void CheckMenus()
 {
@@ -2827,15 +3185,18 @@ static uint64_t Require_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
 {
     const uintptr_t L = (uintptr_t)a1;
 
-    if (L && L == *(const uintptr_t*)(g_base + kLuaState) && T7Maps_UsingMods() && UiTryLock())
+    if (!g_frontendInjectionBlocked.load(std::memory_order_acquire) &&
+        L && L == *(const uintptr_t*)(g_base + kLuaState) && T7Maps_UsingMods() && UiTryLock())
     {
         RunLuaOn(L, T7Maps_ModFilesLua(), "=bo3customs_mod_files");
+        RunLuaOn(L, k_lobbyTargetLua, "=bo3customs_lobby_target");
         RunLuaOn(L, k_lobbyParityLua, "=bo3customs_lobby");
         RunLuaOn(L, k_pcParityLua, "=bo3customs_parity_early");
         UiUnlock();
     }
 
-    if (L && L == *(const uintptr_t*)(g_base + kLuaState) && T7Maps_UsingMods() && UiTryLock())
+    if (!g_frontendInjectionBlocked.load(std::memory_order_acquire) &&
+        L && L == *(const uintptr_t*)(g_base + kLuaState) && T7Maps_UsingMods() && UiTryLock())
     {
         const char* const module = (const char*)a2;
         const bool dll = T7Maps_DllModLoaded();
@@ -2862,7 +3223,19 @@ static uint64_t Require_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
         UiUnlock();
     }
 
-    return ((Passthrough_t)g_requireOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
+    const uint64_t result =
+        ((Passthrough_t)g_requireOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
+
+    // A caller may retain the native require instead of our Lua wrapper.
+    // Refresh after LobbyData is loaded before that caller resumes building menus.
+    if (!g_frontendInjectionBlocked.load(std::memory_order_acquire) &&
+        L && L == *(const uintptr_t*)(g_base + kLuaState) && T7Maps_UsingMods() && UiTryLock())
+    {
+        RunLuaOn(L, k_lobbyTargetLua, "=bo3customs_lobby_target_ready");
+        UiUnlock();
+    }
+
+    return result;
 }
 
 static void HookRequire()
@@ -2881,18 +3254,62 @@ static uint64_t AddMenu_h(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, ui
                           double x0, double x1, double x2, double x3, double x4, double x5, double x6, double x7)
 {
     const char* const menu = (const char*)a2;
-
-    if (menu && RangeReadable(a2, 5) && strcmp(menu, "main") == 0 && InMenus())
+    const bool main = menu && RangeReadable(a2, 5) && strcmp(menu, "main") == 0 && InMenus();
+    const uint64_t result =
+        ((Passthrough_t)g_addMenuOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
+    if (main)
     {
+        const bool recovering = g_frontendInjectionBlocked.exchange(false, std::memory_order_acq_rel);
+        if (recovering)
+        {
+            // A successfully added main menu is a positive recovery signal for
+            // this UI state. Drop caches tied to the failed graph before the
+            // normal pending-injection path runs again.
+            g_pcUtilState = 0;
+            g_mouseState = 0;
+            T7Log_Write("[Lua] main menu registered after a UI error; retrying compatibility injection");
+        }
         T7Maps_MenusBuilt();
-        g_forceInject = true;
-        AddPcUtil();
-        InjectScripts();
-        g_forceInject = false;
-        CheckMenus();
+        g_completedMainState.store(*(const uintptr_t*)(g_base + kLuaState), std::memory_order_release);
+        g_menuInitPending = true;
     }
+    return result;
+}
 
-    return ((Passthrough_t)g_addMenuOriginal)(a1, a2, a3, a4, a5, a6, x0, x1, x2, x3, x4, x5, x6, x7);
+static bool FrontendReadyForInjection()
+{
+    if (g_frontendInjectionBlocked.load(std::memory_order_acquire))
+        return false;
+    const uintptr_t state = *(const uintptr_t*)(g_base + kLuaState);
+    if (!state || !UiUp()) return false;
+    if (T7Maps_InLevel() || state == g_completedMainState.load(std::memory_order_acquire))
+        return true;
+
+    // A late plugin injection may miss AddMenu. Probe only after native frames
+    // have progressed; do not require modules while the startup menu is building.
+    static uintptr_t candidate = 0;
+    static uint32_t frames = 0;
+    static uint32_t generation = 0;
+    static bool recoveryTried = false;
+    const uint32_t current = g_frontendGeneration.load(std::memory_order_acquire);
+    if (candidate != state || generation != current) { candidate = state; generation = current; frames = 0; recoveryTried = false; }
+    if (++frames < 30 || frames % 30 != 0 || !UiTryLock()) return false;
+    SetDvar("bo3customs_menus", "0");
+    const bool probed = RunLuaOn(state, k_menusProbeLua, "=bo3customs_startup_menu_probe");
+    const uintptr_t dvar = FindDvar("bo3customs_menus");
+    const char* const text = dvar ? DvarText(dvar) : nullptr;
+    const bool ready = probed && text && atoi(text) == 1;
+    const bool broken = probed && text && atoi(text) == 2;
+    if (ready) g_completedMainState.store(state, std::memory_order_release);
+    UiUnlock();
+    if (broken && !recoveryTried && T7Maps_UsingMods())
+    {
+        recoveryTried = true;
+        g_frontendInjectionBlocked.store(true, std::memory_order_release);
+        T7Log_Write("[Lua] frontend probe failed; compatibility injection disabled until the next frontend generation");
+        T7Maps_MenusBroken();
+    }
+    return ready;
 }
 
 static void HookAddMenu()
@@ -3085,11 +3502,42 @@ void T7Lua_Install(uintptr_t base)
     HookView();
 }
 
+void T7Lua_FrontendWillLoad()
+{
+    T7Lua::g_completedMainState.store(0, std::memory_order_release);
+    T7Lua::g_frontendGeneration.fetch_add(1, std::memory_order_acq_rel);
+    T7Lua::g_menuInitPending.store(false, std::memory_order_release);
+    T7Lua::g_frontendInjectionBlocked.store(false, std::memory_order_release);
+}
+
+void T7Lua_OnUiLuaError(uintptr_t state)
+{
+    using namespace T7Lua;
+
+    if (!g_base || !state || state != *(const uintptr_t*)(g_base + kLuaState) ||
+        T7Maps_InLevel() || !T7Maps_UsingMods())
+        return;
+
+    bool expected = false;
+
+    if (!g_frontendInjectionBlocked.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return;
+
+    // A Lua exception invalidates the earlier AddMenu("main") observation,
+    // even when the engine reuses the same UI-state address. Keep selected mod
+    // zones intact, but stop adding compatibility UI to this broken generation.
+    g_completedMainState.store(0, std::memory_order_release);
+    g_menuInitPending.store(false, std::memory_order_release);
+    g_pcUtilState = 0;
+    g_mouseState = 0;
+    T7Log_Write("[Lua] UI error in a modded frontend; pausing compatibility injection until the next frontend generation");
+}
+
 void T7Lua_Tick()
 {
     using namespace T7Lua;
 
-    if (!g_base)
+    if (!g_base || T7Maps_UiTransitionBusy())
         return;
 
     ++g_ticks;
@@ -3107,7 +3555,21 @@ void T7Lua_Tick()
     }
 #endif
 
-    AddPcUtil();
+    if (!FrontendReadyForInjection())
+        return;
+
+    if (g_menuInitPending && UiUp() && UiTryLock())
+    {
+        g_menuInitPending = false;
+        g_forceInject = true;
+        AddPcUtil();
+        InjectScripts();
+        g_forceInject = false;
+        CheckMenus();
+        UiUnlock();
+    }
+    else
+        AddPcUtil();
 
     if ((g_ticks % 15) == 0)
         ShowShare();
@@ -3184,6 +3646,16 @@ void T7Lua_TraceState(const char* reason)
 bool T7Lua_IsUiState(uintptr_t L)
 {
     return T7Lua::g_base && L == *(const uintptr_t*)(T7Lua::g_base + T7Lua::kLuaState);
+}
+
+bool T7Lua_PrepareModUiUnload()
+{
+    using namespace T7Lua;
+    T7Log_Write("[Lua] mod unload keeps %u shared Lua chunk(s) alive (%llu retained bytes, %llu mapped bytes outside the script heap)",
+                g_retainedLuaCount.load(std::memory_order_relaxed),
+                (unsigned long long)g_retainedLuaBytes.load(std::memory_order_acquire),
+                (unsigned long long)g_retainedLuaMapped.load(std::memory_order_acquire));
+    return true;
 }
 
 void T7Lua_RunShareVm(uintptr_t L)

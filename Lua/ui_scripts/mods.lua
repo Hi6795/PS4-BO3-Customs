@@ -15,7 +15,6 @@ local UI = { logged = {}, pageSize = 6, rows = {} }
 rawset(_G, "BO3CustomsModsUI", UI)
 
 local ButtonId = "btnModsLoad"
-local ModeIds = { btnCP = true, btnMP = true, btnZM = true, btnCPZM = true, btnBonusModes = true }
 
 local function Log(text)
   local tabs = rawget(_G, "BO3CustomsMapTabs")
@@ -172,6 +171,17 @@ local function SameNames(a, b)
     end
   end
   return true
+end
+
+-- Closing the menu is not itself a mod change.  Re-applying the current
+-- stack while a player is only scrolling rebuilds the frontend unnecessarily
+-- and can race a native transition.  Keep an outstanding request eligible,
+-- but otherwise apply only when the chosen and active stacks differ.
+local function NeedsApply()
+  if UI.pending ~= nil then
+    return true
+  end
+  return not SameNames(ChosenList(), ActiveList())
 end
 
 local function ModLabel(mod)
@@ -479,9 +489,22 @@ function UI.Choose(menu, controller, name)
     return
   end
   UI.controller = Controller(controller)
-  UI.pending = { menu = menu, controller = Controller(controller) }
+  -- Preserve the last confirmed menu choice until the native callback
+  -- reports whether this request was accepted.
+  local previous = {}
+  for i, selected in ipairs(ChosenList()) do
+    previous[i] = selected
+  end
+  UI.pending = { menu = menu, controller = Controller(controller), request = name, previous = previous }
   Log("chose " .. tostring(name) .. " (controller " .. type(controller) .. ")")
-  engine.SetDvar("bo3customs_mod", name)
+  local ok, err = pcall(engine.SetDvar, "bo3customs_mod", name)
+  if not ok then
+    UI.pending = nil
+    Log("selection request failed: " .. tostring(err))
+    UI.SetStatus("Unable to update mod selection. Your previous selection is unchanged.")
+    return false
+  end
+  return true
 end
 
 function UI.SetChosen(list)
@@ -492,6 +515,12 @@ function UI.SetChosen(list)
 end
 
 function UI.Toggle(menu, controller, folder)
+  -- Native selection uses comma-separated folder names. Reject malformed
+  -- catalog entries before they can alter the user's selected mod stack.
+  if type(folder) ~= "string" or folder == "" or #folder >= 56 or
+      string.find(folder, ",", 1, true) then
+    return
+  end
   if type(rawget(_G, "BO3CustomsSessionMods")) == "table" then
     UI.SetStatus(StatusText())
     return
@@ -508,8 +537,9 @@ function UI.Toggle(menu, controller, folder)
   if not removed then
     table.insert(list, folder)
   end
-  UI.Choose(menu, controller, #list > 0 and table.concat(list, ",") or "!off")
-  UI.SetChosen(list)
+  if UI.Choose(menu, controller, #list > 0 and table.concat(list, ",") or "!off") then
+    UI.SetChosen(list)
+  end
 end
 
 function UI.Unload(menu, controller)
@@ -518,8 +548,9 @@ function UI.Unload(menu, controller)
     return
   end
   -- Queue recovery before refreshing widgets supplied by the active mod.
-  UI.Choose(menu, controller, "!off")
-  UI.SetChosen({})
+  if UI.Choose(menu, controller, "!off") then
+    UI.SetChosen({})
+  end
 end
 
 function UI.Open(menu, controller, page)
@@ -576,8 +607,12 @@ function UI.Open(menu, controller, page)
 end
 
 function UI.OpenMenu(menu, controller)
+  controller = Controller(controller)
   if UI.pcMenu and type(OpenPopup) == "function" then
+    local opening = UI.opening
+    UI.opening = true
     local ok, err = pcall(OpenPopup, menu, "MenuModsLoad", controller)
+    UI.opening = opening
     if ok then
       return true
     end
@@ -588,7 +623,15 @@ end
 
 function UI.Applied(name, state, message)
   local pending = UI.pending
+  -- A newer request must not be rolled back by an older completion.
+  if pending ~= nil and pending.request ~= name then
+    Log("ignored stale selection response: " .. tostring(name))
+    return
+  end
   UI.pending = nil
+  if state == -1 and pending ~= nil and pending.previous ~= nil then
+    UI.SetChosen(pending.previous)
+  end
   Log("applied " .. tostring(name) .. ": state " .. tostring(state) .. ", " .. tostring(message))
   if UI.SetStatus(tostring(message)) or state ~= -1 or pending == nil or not IsElement(pending.menu) or
       pending.menu ~= UI.menu then
@@ -609,20 +652,24 @@ local function Define(name, fn)
   end
 end
 
-Define("Mods_Enabled", function()
-  return type(rawget(_G, "BO3CustomMods")) == "table"
+-- Keep the MODS entry available even before catalog discovery completes.
+-- An empty catalog must not prevent access to the disable/recovery menu.
+rawset(_G, "Mods_Enabled", function()
+  return true
 end)
 
-Define("Mods_OpenLoadMenu", function(self, element, controller, param, menu)
+function UI.OpenAction(self, element, controller, param, menu)
   local target = menu
   if not IsElement(target) then
     target = self
   end
-  local ok, err = pcall(UI.OpenMenu, target, controller)
+  local ok, err = pcall(UI.OpenMenu, target, Controller(controller))
   if not ok then
     Log("open failed: " .. tostring(err))
   end
-end)
+end
+
+Define("Mods_OpenLoadMenu", UI.OpenAction)
 
 Define("Mods_LoadMod", function(self, element, controller)
   local folder = ModelText(element, "folder")
@@ -702,7 +749,8 @@ end
 local function CheckColor()
   local colors = rawget(_G, "ColorSet")
   local orange = type(colors) == "table" and colors.Orange or nil
-  if type(orange) == "table" and type(orange.r) == "number" then
+  if type(orange) == "table" and type(orange.r) == "number"
+      and type(orange.g) == "number" and type(orange.b) == "number" then
     return orange.r, orange.g, orange.b
   end
   return 1, 0.5, 0.1
@@ -784,7 +832,10 @@ local function ScrollStick(state, event)
       state.offset = ScrollAt(state)
       state.generation = state.generation + 1
     end
-    local elapsed = type(event) == "table" and tonumber(event.timeElapsed) or 16
+    local elapsed = type(event) == "table" and tonumber(event.timeElapsed) or nil
+    if elapsed == nil or elapsed ~= elapsed or elapsed <= 0 then
+      elapsed = 16
+    end
     local offset = state.offset - y * Details.stickSpeed * math.min(elapsed, 100) / 1000
     ScrollMove(state, math.max(0, math.min(state.distance, offset)))
     state.touched = now
@@ -1023,7 +1074,7 @@ if UI.pcMenu then
   end
   LUI.createMenu.MenuModsLoad = function(controller, ...)
     UI.creating = true
-    local made, menu = pcall(create, controller, ...)
+    local made, menu = pcall(create, Controller(controller), ...)
     UI.creating = false
     if not made then
       error(menu, 0)
@@ -1042,8 +1093,12 @@ if UI.pcMenu then
             UI.status = nil
             UI.rows = {}
           end
-          Log("menu closed: applying the mod changes")
-          pcall(engine.SetDvar, "bo3customs_mods_apply", 1)
+          if NeedsApply() then
+            Log("menu closed: applying the mod changes")
+            pcall(engine.SetDvar, "bo3customs_mods_apply", 1)
+          else
+            Log("menu closed: no pending mod changes")
+          end
         end)
       end
     end
@@ -1054,21 +1109,39 @@ else
   Log("pc mods menu unavailable: " .. tostring(problem))
 end
 
-local function AddModsButton(controller, buttons)
-  if type(buttons) ~= "table" or type(rawget(_G, "BO3CustomMods")) ~= "table" then
+local function IsMainMenuTarget(id)
+  local data = rawget(_G, "LobbyData")
+  local targets = type(data) == "table" and rawget(data, "UITargets") or nil
+  local main = type(targets) == "table" and rawget(targets, "UI_MODESELECT") or nil
+  if type(main) == "table" and main.id ~= nil then
+    return id == main.id
+  end
+  -- Console frontend builds can omit UI_MODESELECT. PS5 logs show the
+  -- top-level mode-select target is 1; secondary lobbies use other IDs.
+  -- Only use this narrow fallback when the stock target is unavailable.
+  return id == 1
+end
+
+local function AddModsButton(controller, id, buttons)
+  -- Only the top-level mode-select screen owns MODS. Never inject into
+  -- campaign/multiplayer/zombies lobbies or other secondary screens.
+  if not IsMainMenuTarget(id) or type(buttons) ~= "table" then
+    -- PS4/PS5 frontend builds can use a different target ID. Record the
+    -- actual ID and the expected one before changing menu routing.
+    local data = rawget(_G, "LobbyData")
+    local targets = type(data) == "table" and rawget(data, "UITargets") or nil
+    local main = type(targets) == "table" and rawget(targets, "UI_MODESELECT") or nil
+    local expected = type(main) == "table" and main.id or nil
+    LogOnce("skip " .. tostring(id), "MODS button skipped: target=" .. tostring(id) ..
+      " mode-select=" .. tostring(expected) .. " buttons=" .. tostring(type(buttons)))
     return
   end
-  local modes = false
+  -- The MODS entry is a recovery path, not a game-mode-dependent feature.
+  -- The main menu can have no mode buttons and the catalog can be empty.
   for _, entry in ipairs(buttons) do
-    if type(entry) == "table" then
-      if entry.customId == ButtonId then
-        return
-      end
-      modes = modes or ModeIds[entry.customId] == true
+    if type(entry) == "table" and entry.customId == ButtonId then
+      return
     end
-  end
-  if not modes then
-    return
   end
   local selected = false
   pcall(function()
@@ -1076,7 +1149,7 @@ local function AddModsButton(controller, buttons)
   end)
   table.insert(buttons, {
     optionDisplay = "MENU_MODS_CAPS",
-    action = rawget(_G, "Mods_OpenLoadMenu"),
+    action = UI.OpenAction,
     param = nil,
     customId = ButtonId,
     isLargeButton = false,
@@ -1087,7 +1160,7 @@ local function AddModsButton(controller, buttons)
     warning = false,
   })
   UI.buttonAdded = true
-  LogOnce("added", "MODS button added (menu script v5)")
+  LogOnce("added", "MODS button added (menu script v7)")
 end
 
 local function HideOnline(buttons)
@@ -1108,9 +1181,15 @@ local function HideOnline(buttons)
 end
 
 lobbyMenus.AddButtonsForTarget = function(controller, id, ...)
-  local buttons = stockAdd(controller, id, ...)
+  local ok, buttons = pcall(stockAdd, controller, id, ...)
+  if not ok then
+    -- A stock menu-builder error must not escape this recovery wrapper and
+    -- abort the LUI target refresh. Do not reuse a prior target's buttons.
+    LogOnce("stock target " .. tostring(id), "stock lobby button build failed: " .. tostring(buttons))
+    return {}
+  end
   pcall(HideOnline, buttons)
-  local ok, err = pcall(AddModsButton, controller, buttons)
+  local ok, err = pcall(AddModsButton, controller, id, buttons)
   if not ok then
     LogOnce("add " .. tostring(err), "button failed: " .. tostring(err))
   end
@@ -1128,6 +1207,29 @@ for name, action in pairs(ownedActions) do
     return original(self, element, controller, param, menu, ...)
   end)
 end
+
+
+local function BindMenuQuery(name, query)
+  local original = rawget(_G, name)
+  rawset(_G, name, function(...)
+    if UI.creating or UI.opening or UI.menu ~= nil or type(original) ~= "function" then
+      return query(...)
+    end
+    return original(...)
+  end)
+end
+
+BindMenuQuery("Mods_IsUsingMods", function()
+  return #ActiveList() > 0
+end)
+BindMenuQuery("Mods_UsingModsUgcName", function()
+  local active = ActiveList()[1]
+  return type(active) == "table" and (active.ugc or active.name or "") or ""
+end)
+BindMenuQuery("Mods_UsingModsInternalName", function()
+  local active = ActiveList()[1]
+  return type(active) == "table" and (active.internal or active.name or "") or ""
+end)
 
 RefreshLobby()
 Log("installed")

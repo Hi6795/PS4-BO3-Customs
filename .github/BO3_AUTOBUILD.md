@@ -1,21 +1,34 @@
-# BO3 Customs automatic builds and prereleases
+# BO3 Customs builds, prereleases and Discord notices
 
-Every push to `nexus/standalone-converter` starts **BO3 Auto Build**. A newer
-push cancels an older in-progress build. No game-source fixes are merged to
-`main` by this system.
+## Build from the fork's main branch
 
-The workflow runs the committed SPRX host regression programs, release-policy
-and package-verification tests, the converter's existing offline Windows test
-suite, the Windows converter publish profile, and the Linux OpenOrbis/GoldHEN
-SPRX cross-build of every native translation unit. Every artifact records its exact source SHA, workflow run, run
-attempt, file sizes and SHA-256 checksums. Expired, mismatched, incomplete or
-failed builds cannot be published.
+Every push to `main` in `Zorian1337/PS4-BO3-Customs`, or a manual run of
+**BO3 Auto Build** on `main`, runs the host checks and Linux OpenOrbis/GoldHEN
+SPRX build. The SPRX job compiles and inspects all native translation units
+with the pinned toolchain. It creates a commit/run-specific SPRX Actions
+artifact retained for 14 days. The fork workflow does not create a GitHub
+Release or upload to a console. The separate Windows FF Porter build remains
+on the upstream converter branch so its tests cannot block the fork's SPRX
+artifact.
+
+The same workflow still supports pushes to the upstream repository's
+`nexus/standalone-converter` branch. A newer push cancels an older in-progress
+build. No game-source fixes are merged to `main` automatically.
+
+On this fork's `main`, the workflow runs the committed SPRX host regression
+programs, release-policy and package-verification tests, and the Linux
+OpenOrbis/GoldHEN SPRX cross-build of every native translation unit. On the
+upstream converter branch only, it also runs the Windows converter checks and
+publish profile. Every artifact records its exact source SHA, workflow run,
+run attempt, file sizes and SHA-256 checksums. Expired, mismatched, incomplete
+or failed builds cannot be published.
 
 ## Hosted SPRX builder
 
-Both components build on GitHub-hosted runners: Windows for the converter,
-Ubuntu 24.04 with LLVM 18 for the SPRX. No personal computer or private ORBIS
-runner needs to remain online.
+The SPRX builds on a GitHub-hosted Ubuntu 24.04 runner with LLVM 18. The
+converter builds on a GitHub-hosted Windows runner only on the upstream
+converter branch. No personal computer or private ORBIS runner needs to
+remain online.
 
 The native job downloads public OpenOrbis 0.5.4 and the pinned GoldHEN CRT
 from upstream, verifies their hashes, compiles all 14 native translation
@@ -36,10 +49,28 @@ segments, then compares every packaged FSELF payload with the inspected
 OELF. Its report is bound to the binary SHA-256 in the release manifest.
 Missing or mismatched target inspection evidence blocks publication.
 
-The original Windows ORBIS project is retained for manual builds. These
-workflows execute the maintained fix branch only and have no pull-request
-execution trigger. Any component failure blocks the `complete` job and
-automatic publication.
+The original Windows ORBIS project is retained for manual builds. The build
+workflow has no pull-request execution trigger. Any component failure blocks
+the `complete` job and automatic publication.
+
+## Discord release notification
+
+`.github/workflows/discord-release.yml` posts a single orange embed when a
+GitHub Release is published. It uses the release's actual notes and attached
+asset URLs, with the `BO3 Customs Releases` identity, a project avatar, and
+mentions disabled. It includes direct asset links and a link to the full release
+page. Notification failures do not invalidate or roll back the release.
+
+Create or rotate a Discord webhook, then add it in repository **Settings →
+Secrets and variables → Actions → New repository secret** as
+`DISCORD_WEBHOOK_URL`. The webhook URL was previously shared in a chat; revoke
+that URL and use a newly generated one. Never put the URL in source, workflow
+arguments, release notes or logs.
+
+GitHub does not start a second workflow for a release created with
+`GITHUB_TOKEN`. The existing manual debug publisher therefore calls the same
+notifier directly after publishing. Releases published through GitHub's UI
+are handled by the `release: published` workflow.
 
 ## Release timing
 

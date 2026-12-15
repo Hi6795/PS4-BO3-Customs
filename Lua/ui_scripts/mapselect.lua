@@ -6,6 +6,7 @@ local Tabs = {
   current = {},
   lists = {},
   menuWrapped = false,
+  injectedMaps = {},
   squareMenus = setmetatable({}, { __mode = "k" }),
   logs = {},
   logged = {},
@@ -106,8 +107,250 @@ local function TitleOf(map)
   return map.id
 end
 
-local function IsCustom(info)
-  return type(info) == "table" and info.bo3_custom == true
+local function CatalogKey(value)
+  if type(value) == "number" then
+    value = tostring(value)
+  end
+  if type(value) ~= "string" then
+    return nil
+  end
+  local text = string.gsub(value, "%^[0-9]", "")
+  text = string.lower(text)
+  text = string.gsub(text, "[%c%s%p]+", "")
+  return text ~= "" and text or nil
+end
+
+local function CatalogCustom(id, info)
+  local idKey = CatalogKey(id)
+  local infoKeys = {}
+  if type(info) == "table" then
+    for _, value in pairs({ info.id, info.mapName, info.mapNameCaps, info.mapname, info.name, info.title,
+      info.displayName, info.mapTitle,
+      info.ugc, info.publisherId, info.publisherID, info.workshopId, info.workshopID,
+      info.workshop_id }) do
+      local key = CatalogKey(value)
+      if key ~= nil then
+        infoKeys[key] = true
+      end
+    end
+  end
+  for _, map in ipairs(AllCustom()) do
+    if type(map) == "table" then
+      local mapKey = CatalogKey(map.id)
+      if idKey ~= nil and mapKey ~= nil and idKey == mapKey then
+        return true
+      end
+      for _, value in pairs({ map.id, map.name, map.title, map.displayName, map.mapTitle,
+        map.ugc, map.publisherId, map.publisherID, map.workshopId, map.workshopID, map.workshop_id }) do
+        local key = CatalogKey(value)
+        if key ~= nil and (infoKeys[key] or key == idKey) then
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
+local function CanonicalCatalogId(id, info)
+  if type(info) ~= "table" then
+    return nil
+  end
+  -- An installed internal ID is authoritative even when its display title is
+  -- shared by another catalog entry.
+  for _, map in ipairs(AllCustom()) do
+    if type(map) == "table" and type(map.id) == "string" and
+      (tostring(id) == map.id or tostring(info.id or "") == map.id) then
+      return map.id
+    end
+  end
+  -- External catalogs commonly key a compatibility row by the Workshop
+  -- PublisherID. Resolve that exact identifier before falling back to title
+  -- matching; titles are not stable enough to be a load target.
+  local rawIds = { id, info.id, info.ugc, info.publisherId, info.publisherID,
+    info.workshopId, info.workshopID, info.workshop_id }
+  for _, raw in pairs(rawIds) do
+    if raw ~= nil then
+      local value = tostring(raw)
+      local match = nil
+      for _, map in ipairs(AllCustom()) do
+        if type(map) == "table" and type(map.id) == "string" then
+          for _, catalogId in pairs({ map.ugc, map.publisherId, map.publisherID,
+            map.workshopId, map.workshopID, map.workshop_id }) do
+            if catalogId ~= nil and tostring(catalogId) == value then
+              if match ~= nil and match ~= map.id then
+                match = false
+                break
+              end
+              match = map.id
+            end
+          end
+          if match == false then
+            break
+          end
+        end
+      end
+      if type(match) == "string" then
+        return match
+      end
+    end
+  end
+  local infoKeys = {}
+  for _, value in pairs({ id, info.id, info.mapName, info.mapNameCaps, info.mapname, info.name, info.title,
+    info.displayName, info.mapTitle,
+    info.ugc, info.publisherId, info.publisherID, info.workshopId, info.workshopID,
+    info.workshop_id }) do
+    local key = CatalogKey(value)
+    if key ~= nil then
+      infoKeys[key] = true
+    end
+  end
+  local match = nil
+  for _, map in ipairs(AllCustom()) do
+    if type(map) == "table" and type(map.id) == "string" then
+      for _, value in pairs({ map.id, map.name, map.title, map.displayName, map.mapTitle,
+        map.ugc, map.publisherId, map.publisherID, map.workshopId, map.workshopID, map.workshop_id }) do
+        local key = CatalogKey(value)
+        if key ~= nil and infoKeys[key] then
+          if match ~= nil and match ~= map.id then
+            return nil
+          end
+          match = map.id
+          break
+        end
+      end
+    end
+  end
+  return match
+end
+
+local function ExistingCatalogEntry(maps, map)
+  if type(maps) ~= "table" or type(map) ~= "table" then
+    return nil
+  end
+  local wanted = {}
+  for _, value in pairs({ map.id, map.name, map.title }) do
+    local key = CatalogKey(value)
+    if key ~= nil then
+      wanted[key] = true
+    end
+  end
+  for id, info in pairs(maps) do
+    if type(info) == "table" then
+      for _, value in pairs({ id, info.id, info.mapName, info.mapname, info.name, info.title }) do
+        local key = CatalogKey(value)
+        if key ~= nil and wanted[key] then
+          return info
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function ExplicitCustom(info)
+  if type(info) ~= "table" then
+    return false
+  end
+  -- Catalog producers use different names for the same user-map flag. Keep
+  -- the category split data-driven and independent of any particular mod.
+  return info.bo3_custom == true or info.isCustom == true or info.is_custom == true or
+    info.isModMap == true or info.is_mod_map == true or info.isUserMap == true or
+    info.is_user_map == true or info.userMap == true or info.user_map == true or
+    info.mapType == "custom" or info.map_type == "custom"
+end
+
+local function IsCustom(info, id, canonicalId, canonicalChecked, catalogMatch)
+  if ExplicitCustom(info) then
+    return true
+  end
+  if canonicalChecked then
+    return canonicalId ~= nil or catalogMatch == true
+  end
+  return CatalogCustom(id, info)
+end
+
+local function ValidMap(id, info, mode)
+  if type(id) ~= "string" or type(info) ~= "table" then
+    return false
+  end
+  if mode ~= nil and info.session_mode ~= mode then
+    return false
+  end
+  return info.dlc_pack ~= -1 and info.isFreeRunMap ~= true
+end
+
+local function DisplayKey(id, info)
+  if type(info) == "table" then
+    for _, value in pairs({ info.mapName, info.mapNameCaps, info.mapname, info.name, info.title,
+      info.displayName, info.mapTitle }) do
+      local key = CatalogKey(value)
+      if key ~= nil then
+        return key
+      end
+    end
+  end
+  return CatalogKey(id)
+end
+
+local function MapPriority(id, info, canonicalId)
+  local score = id == canonicalId and 100 or 0
+  if type(id) == "string" and tonumber(id) == nil then
+    score = score + 2
+  end
+  if type(id) == "string" and (string.sub(id, 1, 3) == "zm_" or string.sub(id, 1, 3) == "mp_") then
+    score = score + 4
+  end
+  if type(info) == "table" and info.bo3_custom == true then
+    score = score + 1
+  end
+  return score
+end
+
+local function VisibleMaps(maps, mode, customs)
+  local visible = {}
+  local winners = {}
+  if type(maps) ~= "table" then
+    return visible
+  end
+  for id, info in pairs(maps) do
+    local canonicalId = customs and type(info) == "table" and CanonicalCatalogId(id, info) or nil
+    local catalogMatch = customs and canonicalId == nil and type(info) == "table" and
+      not ExplicitCustom(info) and CatalogCustom(id, info)
+    local unresolvedAlias = customs and catalogMatch and not (type(id) == "string" and
+        (string.sub(id, 1, 3) == "zm_" or string.sub(id, 1, 3) == "mp_"))
+    if not unresolvedAlias and ValidMap(id, info, mode) and
+      IsCustom(info, id, canonicalId, customs, catalogMatch) == customs then
+      -- Group compatibility aliases by the installed internal map ID first.
+      -- Display titles are only a fallback because aliases can carry translated,
+      -- colored or compatibility-specific labels that differ from the installed row.
+      local key = (customs and canonicalId) or DisplayKey(id, info) or id
+      local previous = winners[key]
+      local priority = MapPriority(id, info, canonicalId)
+      if previous == nil or priority > previous.priority or
+        (priority == previous.priority and tostring(id) < tostring(previous.id)) then
+        if previous ~= nil then
+          visible[previous.id] = nil
+        end
+        winners[key] = { id = id, priority = priority }
+        visible[id] = info
+      end
+    end
+  end
+  return visible
+end
+
+local function NormalizeCatalogEntries(maps)
+  if type(maps) ~= "table" then
+    return
+  end
+  for id, info in pairs(maps) do
+    if type(info) == "table" and CatalogCustom(id, info) then
+      -- Reuse the owning menu's row. Never clone it into a second list or
+      -- rewrite its display fields; title normalization is only for matching.
+      info.bo3_custom = true
+    end
+  end
 end
 
 local function Template(maps, mode)
@@ -129,9 +372,14 @@ local function EnsureCustomEntries()
   if type(maps) ~= "table" then
     return false
   end
+  NormalizeCatalogEntries(maps)
   local templates = {}
   for index, map in ipairs(AllCustom()) do
-    if type(map) == "table" and type(map.id) == "string" and maps[map.id] == nil then
+    if type(map) == "table" and type(map.id) == "string" then
+      local existing = ExistingCatalogEntry(maps, map)
+      if existing ~= nil then
+        existing.bo3_custom = true
+      elseif maps[map.id] == nil then
       local mode = ModeOf(map)
       if templates[mode] == nil then
         templates[mode] = Template(maps, mode) or false
@@ -155,10 +403,224 @@ local function EnsureCustomEntries()
         info.unique_id = 100000 + index
         info.bo3_custom = true
         maps[map.id] = info
+        Tabs.injectedMaps[map.id] = info
+      end
       end
     end
   end
   return true
+end
+
+local function MapRowTitle(value)
+  if type(value) ~= "string" then
+    return nil
+  end
+  local text = string.gsub(value, "%^[0-9]", "")
+  text = string.gsub(text, "%s+", " ")
+  text = string.gsub(text, "^%s*(.-)%s*$", "%1")
+  return text ~= "" and string.lower(text) or nil
+end
+
+local function CopyMapFields(source)
+  local copy = {}
+  for key, value in pairs(source) do
+    copy[key] = value
+  end
+  return copy
+end
+
+local function MapRowStatus(status)
+  local numeric = tonumber(status)
+  if numeric ~= nil then
+    if numeric >= 0 then return numeric end
+    return nil
+  end
+  if type(status) == "boolean" then return status end
+  if type(status) == "string" and string.find(status, "%S") ~= nil then
+    return string.lower(status)
+  end
+  return nil
+end
+
+local function MapRowMetadataScore(models, properties)
+  local score = MapRowStatus(models.compatibilityStatus) ~= nil and 8 or 0
+  local workshop = tonumber(properties.workshopId)
+  if workshop ~= nil and workshop > 0 then score = score + 4 end
+  local stats = properties.mapStatsId
+  if type(stats) == "number" or (type(stats) == "string" and string.find(stats, "%S") ~= nil) then
+    score = score + 2
+  end
+  if type(models.displayText) == "string" and string.find(models.displayText, "%^[0-9]") ~= nil then
+    score = score + 1
+  end
+  return score
+end
+
+local function MapRowTarget(row, target, installed, selected, displayText)
+  local properties = type(row.properties) == "table" and row.properties or {}
+  local models = type(row.models) == "table" and row.models or {}
+  local changeProperties = properties.mapId ~= target or
+    (properties.internalMapName ~= nil and properties.internalMapName ~= target) or
+    (installed and properties.purchasable == true) or
+    (selected and properties.selectIndex ~= true)
+  local changeModels = (models.mapId ~= nil and models.mapId ~= target) or
+    (models.internalMapName ~= nil and models.internalMapName ~= target) or
+    (displayText ~= nil and displayText ~= models.displayText)
+  if not changeProperties and not changeModels then
+    return row
+  end
+  local copy = CopyMapFields(row)
+  if changeProperties then
+    copy.properties = CopyMapFields(properties)
+    copy.properties.mapId = target
+    if properties.internalMapName ~= nil then copy.properties.internalMapName = target end
+    if installed then copy.properties.purchasable = false end
+    if selected then copy.properties.selectIndex = true end
+  end
+  if changeModels then
+    copy.models = CopyMapFields(models)
+    if models.mapId ~= nil then copy.models.mapId = target end
+    if models.internalMapName ~= nil then copy.models.internalMapName = target end
+    if displayText ~= nil then copy.models.displayText = displayText end
+  end
+  return copy
+end
+
+local function NormalizeMapRows(items, mode, customs)
+  if type(items) ~= "table" or #items == 0 then
+    return items
+  end
+  local maps = type(CoD.mapsTable) == "table" and CoD.mapsTable or {}
+  local groups, byTarget, byTitle, validTargets = {}, {}, {}, {}
+  local styledTargets, styledTitles = {}, {}
+  local function keepStyle(styles, key, candidate)
+    if key ~= nil and (styles[key] == nil or candidate.score > styles[key].score) then
+      styles[key] = candidate
+    end
+  end
+  local function agrees(candidate, status)
+    return candidate ~= nil and (status == nil or candidate.status == nil or status == candidate.status)
+  end
+  local function root(group)
+    if group ~= nil and group.parent ~= nil then
+      group.parent = root(group.parent)
+      return group.parent
+    end
+    return group
+  end
+  local function prefer(group, candidate)
+    if group.best == nil or candidate.score > group.best.score then
+      group.best = candidate
+    end
+    group.selected = group.selected or candidate.selected
+  end
+  for index, row in ipairs(items) do
+    local properties = type(row) == "table" and type(row.properties) == "table" and row.properties or {}
+    local models = type(row) == "table" and type(row.models) == "table" and row.models or {}
+    local rawId = properties.mapId or models.mapId or properties.internalMapName or models.internalMapName
+    local target, title, score, installed, keep = nil, nil, 0, false, true
+    if type(rawId) == "string" or type(rawId) == "number" then
+      rawId = tostring(rawId)
+      local info = {
+        id = properties.internalMapName or models.internalMapName,
+        mapName = models.mapName, mapNameCaps = models.displayText,
+        name = models.text, title = models.title,
+        workshopId = properties.workshopId or models.workshopId,
+        ugc = properties.ugc or models.ugc,
+        publisherId = properties.publisherId or models.publisherId,
+      }
+      local canonicalId = CanonicalCatalogId(rawId, info)
+      local catalog = canonicalId ~= nil and CustomById(canonicalId) or nil
+      installed = catalog ~= nil
+      target = canonicalId or rawId
+      local metadata = type(maps[target]) == "table" and maps[target] or maps[rawId]
+      local custom = installed or IsCustom(metadata, target) or ExplicitCustom(properties) or ExplicitCustom(models)
+      if customs ~= nil and custom ~= customs then keep = false end
+      if installed and mode ~= nil and (ModeOf(catalog) == "mp" and Multiplayer() or Zombies()) ~= mode then
+        keep = false
+      elseif type(metadata) == "table" and mode ~= nil and metadata.session_mode ~= nil and
+        metadata.session_mode ~= mode then
+        keep = false
+      end
+      -- Numeric catalog IDs are metadata, never native map load targets.
+      if target == "" or tonumber(target) ~= nil then
+        keep = false
+      elseif keep and not installed and type(metadata) ~= "table" and properties.purchasable ~= true then
+        if validTargets[target] == nil then
+          local ok, valid = false, false
+          if type(Engine) == "table" and type(Engine.IsMapValid) == "function" then
+            ok, valid = pcall(Engine.IsMapValid, target)
+          end
+          validTargets[target] = ok and valid == true
+        end
+        keep = validTargets[target]
+      end
+      title = MapRowTitle(models.displayText or models.mapName or models.text or models.title)
+      score = installed and 100 or 0
+      -- Keep the provider's compatibility/stats contract when its plain catalog
+      -- row and enriched row describe the same installed map.
+      score = score + MapRowMetadataScore(models, properties)
+    end
+    if keep then
+      local candidate = { row = row, target = target, title = title, installed = installed,
+        status = MapRowStatus(models.compatibilityStatus), score = score,
+        selected = properties.selectIndex == true }
+      if title ~= nil and type(models.displayText) == "string" and
+        string.find(models.displayText, "%^[0-9]") ~= nil then
+        keepStyle(styledTargets, target, candidate)
+        keepStyle(styledTitles, title, candidate)
+      end
+      local idGroup, titleGroup = root(target ~= nil and byTarget[target] or nil),
+        root(title ~= nil and byTitle[title] or nil)
+      local group = idGroup or titleGroup
+      if group == nil then
+        group = { first = index }
+        groups[#groups + 1] = group
+      elseif idGroup ~= nil and titleGroup ~= nil and idGroup ~= titleGroup then
+        local other = titleGroup
+        group = idGroup
+        if other.first < group.first then group, other = other, group end
+        other.parent = group
+        prefer(group, other.best)
+        group.selected = group.selected or other.selected
+      end
+      prefer(group, candidate)
+      if target ~= nil then byTarget[target] = group end
+      if title ~= nil then byTitle[title] = group end
+    end
+  end
+  local result = {}
+  for _, group in ipairs(groups) do
+    if group.parent == nil then
+      local best = group.best
+      local style = best.target ~= nil and styledTargets[best.target] or nil
+      local titleStyle = best.title ~= nil and styledTitles[best.title] or nil
+      if not agrees(style, best.status) then style = nil end
+      if agrees(titleStyle, best.status) and (style == nil or titleStyle.score > style.score) then style = titleStyle end
+      local displayText = style ~= nil and style.row.models.displayText or nil
+      result[#result + 1] = best.target ~= nil and
+        MapRowTarget(best.row, best.target, best.installed, group.selected, displayText) or best.row
+    end
+  end
+  local unchanged = #items == #result
+  for index, row in ipairs(result) do
+    if items[index] ~= row then unchanged = false; break end
+  end
+  if unchanged then return items end
+  local category = customs == nil and "provider" or (customs and "custom" or "standard")
+  LogOnce("map rows " .. tostring(mode) .. category .. #items .. ":" .. #result,
+    "map list " .. tostring(mode) .. " " .. category .. ": " .. #items .. " -> " .. #result .. " rows")
+  for key, value in pairs(items) do
+    if type(key) ~= "number" then result[key] = value end
+  end
+  return result
+end
+
+local function NormalizeZMRows(items, controller)
+  local customs = nil
+  local tab = Tabs.current[controller or 0]
+  if tab ~= nil then customs = tab == "custom" end
+  return NormalizeMapRows(items, Zombies(), customs)
 end
 
 local function TitleSet()
@@ -855,7 +1317,9 @@ local function FocusedCustom(element, menu, kind, controller)
   end
   LogOnce("focused " .. kind .. tostring(id) .. tostring(from),
     "focused " .. kind .. " map " .. tostring(id) .. " (from " .. tostring(from) .. ")")
-  local map = CustomById(id)
+  local row = type(CoD.mapsTable) == "table" and CoD.mapsTable[id] or nil
+  local canonicalId = CanonicalCatalogId(id, row)
+  local map = CustomById(canonicalId or id)
   if map == nil then
     return nil
   end
@@ -1164,21 +1628,11 @@ local function AddUninstallButton(menu, controller, kind)
   menu:AddButtonCallbackFunction(menu, controller, SquareButton(), nil, action, condition, false)
 end
 
-local function TabOf(info)
-  if IsCustom(info) then
+local function TabOf(info, id)
+  if IsCustom(info, id) then
     return "custom"
   end
   return "standard"
-end
-
-local function TabTable(maps, tab)
-  local only = {}
-  for id, info in pairs(maps) do
-    if type(info) == "table" and info.session_mode == Zombies() and TabOf(info) == tab then
-      only[id] = info
-    end
-  end
-  return only
 end
 
 local function Current(controller)
@@ -1189,7 +1643,7 @@ local function StartingTab(controller)
   local mapName = Engine.DvarString(nil, "ui_mapname")
   local info = type(CoD.mapsTable) == "table" and CoD.mapsTable[mapName] or nil
   if type(info) == "table" and info.session_mode == Zombies() then
-    return TabOf(info)
+    return TabOf(info, mapName)
   end
   return Current(controller)
 end
@@ -1221,19 +1675,43 @@ end
 
 local ZMMenuFile = "ui/uieditor/menus/zm/zmmapselection.lua"
 
-local function ModOwns(file)
+local function ExternalZMOwner()
+  -- Do not identify a particular mod. Any loaded replacement under the ZM
+  -- menu namespace owns its own row/compatibility contract. The stock path is
+  -- included for engines that report the canonical menu file directly.
   local files = rawget(_G, "BO3CustomsModFiles")
-  return type(files) == "table" and files[file] ~= nil
-end
-
-local function StockMaps()
-  local stock = {}
-  for id, info in pairs(CoD.mapsTable) do
-    if not IsCustom(info) then
-      stock[id] = info
+  if type(files) ~= "table" then
+    return false
+  end
+  for file in pairs(files) do
+    if type(file) == "string" then
+      local normalized = string.lower(string.gsub(file, "\\", "/"))
+      if normalized == ZMMenuFile or
+        (string.sub(normalized, 1, 21) == "ui/uieditor/menus/zm/" and
+          (string.find(normalized, "mapselect", 1, true) ~= nil or
+           string.find(normalized, "mapselection", 1, true) ~= nil)) then
+        return true
+      end
     end
   end
-  return stock
+  return false
+end
+
+local function RemoveInjectedEntries()
+  local maps = CoD.mapsTable
+  if type(maps) ~= "table" then
+    Tabs.injectedMaps = {}
+    return
+  end
+  for id, info in pairs(Tabs.injectedMaps) do
+    -- Remove only the exact table object created by BO3-Customs. If the
+    -- external menu replaced it, preserve the owner's row even when the ID
+    -- happens to match one of ours.
+    if maps[id] == info then
+      maps[id] = nil
+    end
+  end
+  Tabs.injectedMaps = {}
 end
 
 local function BuildWith(maps, prepare, ...)
@@ -1255,15 +1733,19 @@ local function WrapMapsList()
   local prepare = source.prepare
   source.bo3Wrapped = true
   source.prepare = function(controller, ...)
-    if type(CoD.mapsTable) == "table" and ModOwns(ZMMenuFile) then
-      LogOnce("zm owned", "a loaded mod has its own zm map menu; custom maps are left to it")
-      return BuildWith(StockMaps(), prepare, controller, ...)
+    if type(CoD.mapsTable) == "table" and ExternalZMOwner() then
+      NormalizeCatalogEntries(CoD.mapsTable)
+      RemoveInjectedEntries()
+      LogOnce("zm owned", "external zm builder retained; completed rows normalized by list prepare")
+      return prepare(controller, ...)
     end
     if type(controller) ~= "number" or Choosing(controller) or type(CoD.mapsTable) ~= "table" then
       return prepare(controller, ...)
     end
     EnsureCustomEntries()
-    return BuildWith(TabTable(CoD.mapsTable, Current(controller)), prepare, controller, ...)
+    -- The provider needs all aliases to produce its own labels and metadata.
+    -- Category filtering and deduplication happen on its completed rows.
+    return prepare(controller, ...)
   end
   return true
 end
@@ -1281,7 +1763,7 @@ local function WrapCombatRecord()
     end
     local stock = {}
     for id, info in pairs(CoD.mapsTable) do
-      if not IsCustom(info) then
+      if ValidMap(id, info, Zombies()) and not IsCustom(info, id) then
         stock[id] = info
       end
     end
@@ -1290,7 +1772,11 @@ local function WrapCombatRecord()
 end
 
 local function AddTabs(menu, controller)
-  if menu.BO3TabBar ~= nil or menu.MapList == nil or Choosing(controller) then
+  if menu.BO3TabBar ~= nil or menu.MapList == nil or menu.mapCategoriesList ~= nil or Choosing(controller) then
+    return
+  end
+  if type(menu.addElement) ~= "function" or type(menu.MapList.setTopBottom) ~= "function" or
+    type(menu.MapList.updateDataSource) ~= "function" then
     return
   end
   local count = #CustomList("zm")
@@ -1304,7 +1790,7 @@ local function AddTabs(menu, controller)
   if CoD.FE_TabBar == nil then
     return
   end
-  EnsureCustomEntries()
+  if not ExternalZMOwner() then EnsureCustomEntries() end
   Tabs.current[controller] = StartingTab(controller)
 
   local bar = CoD.FE_TabBar.new(menu, controller)
@@ -1319,6 +1805,7 @@ local function AddTabs(menu, controller)
 
   local watcher = LUI.UIElement.new()
   menu:addElement(watcher)
+  menu.BO3TabWatcher = watcher
   watcher:linkToElementModel(bar.Tabs.grid, "bo3Tab", true, function(model)
     local tab = Engine.GetModelValue(model)
     if type(tab) ~= "string" or tab == "" or tab == Current(controller) then
@@ -1380,7 +1867,7 @@ local function CreateWithRefresh(create, controller, kind, ...)
   local square = false
   local count = 0
   local used = {}
-  class.AddButtonCallbackFunction = function(menu, element, buttonController, button, keyShortcut, action, condition, ...)
+  local hookedAdd = function(menu, element, buttonController, button, keyShortcut, action, condition, ...)
     count = count + 1
     if button ~= nil then
       used[button] = true
@@ -1399,8 +1886,11 @@ local function CreateWithRefresh(create, controller, kind, ...)
     end
     return a, b, c
   end
+  class.AddButtonCallbackFunction = hookedAdd
   local ok, menu = pcall(create, controller, ...)
-  class.AddButtonCallbackFunction = add
+  if class.AddButtonCallbackFunction == hookedAdd then
+    class.AddButtonCallbackFunction = add
+  end
   if not ok then
     local text = tostring(menu)
     Log(kind .. " map menu failed to build with the plugin's button hook; building it again without the hook")
@@ -1418,15 +1908,42 @@ local function HasCustoms(sessionMode)
   if type(CoD.mapsTable) ~= "table" then
     return false
   end
-  for _, info in pairs(CoD.mapsTable) do
-    if IsCustom(info) and info.session_mode == sessionMode then
-      return true
-    end
+  return next(VisibleMaps(CoD.mapsTable, sessionMode, true)) ~= nil
+end
+
+local function RemoveOwnedTabs(menu)
+  -- Remove only our tab bar when the provider has its own category control.
+  local bar = menu ~= nil and menu.BO3TabBar or nil
+  local watcher = menu ~= nil and menu.BO3TabWatcher or nil
+  if bar == nil and watcher == nil then
+    return
   end
-  return false
+  local function remove(element)
+    if element == nil then return end
+    if type(menu.removeElement) == "function" then pcall(menu.removeElement, menu, element) end
+    if type(element.close) == "function" then pcall(element.close, element) end
+  end
+  remove(watcher)
+  remove(bar)
+  menu.BO3TabBar = nil
+  menu.BO3TabWatcher = nil
+  if menu.MapList ~= nil and type(menu.MapList.setTopBottom) == "function" then
+    pcall(menu.MapList.setTopBottom, menu.MapList, true, false, 92, 548)
+  end
 end
 
 local function RefreshZombies(menu, controller)
+  if ExternalZMOwner() then
+    RemoveInjectedEntries()
+    if menu ~= nil and menu.mapCategoriesList ~= nil then
+      RemoveOwnedTabs(menu)
+      Tabs.current[controller] = nil
+      if menu.MapList ~= nil and type(menu.MapList.updateDataSource) == "function" then
+        pcall(menu.MapList.updateDataSource, menu.MapList)
+      end
+      return
+    end
+  end
   if menu.BO3TabBar == nil then
     AddTabs(menu, controller)
     return
@@ -1455,16 +1972,49 @@ local function RefreshMultiplayer(menu, controller)
   end
 end
 
+local function RefreshOwnedMapTable(current, refreshed)
+  if type(current) ~= "table" or type(refreshed) ~= "table" then
+    return false
+  end
+  local external = {}
+  for id, info in pairs(current) do
+    if Tabs.injectedMaps[id] ~= info and type(info) == "table" and CatalogCustom(id, info) then
+      external[id] = info
+    end
+  end
+  for id in pairs(current) do
+    current[id] = nil
+  end
+  for id, info in pairs(refreshed) do
+    current[id] = info
+  end
+  for id, info in pairs(external) do
+    current[id] = info
+  end
+  return true
+end
+
 function Tabs.Refreshed()
   local pending = Tabs.pending
   Tabs.pending = nil
+  local externalOwner = ExternalZMOwner()
   if type(Engine.GetGDTMapsTable) == "function" then
     local ok, maps = pcall(Engine.GetGDTMapsTable)
     if ok and type(maps) == "table" then
-      CoD.mapsTable = maps
+      if externalOwner and RefreshOwnedMapTable(CoD.mapsTable, maps) then
+        -- Keep the table object used by the owning menu; other mods may hold
+        -- references to it while native map metadata is refreshed.
+      else
+        CoD.mapsTable = maps
+      end
     end
   end
-  EnsureCustomEntries()
+  if externalOwner then
+    NormalizeCatalogEntries(CoD.mapsTable)
+    RemoveInjectedEntries()
+  else
+    EnsureCustomEntries()
+  end
   if type(pending) ~= "table" or pending.menu == nil then
     return
   end
@@ -1502,8 +2052,19 @@ local function WrapMenu()
   local create = LUI.createMenu.ZMMapSelection
   Tabs.menuWrapped = true
   LUI.createMenu.ZMMapSelection = function(controller, ...)
-    if ModOwns(ZMMenuFile) then
-      return create(controller, ...)
+    if ExternalZMOwner() then
+      RemoveInjectedEntries()
+      local menu = create(controller, ...)
+      if menu ~= nil and menu.mapCategoriesList ~= nil then
+        Tabs.current[controller] = nil
+        RemoveOwnedTabs(menu)
+        if menu.MapList ~= nil and type(menu.MapList.updateDataSource) == "function" then
+          pcall(menu.MapList.updateDataSource, menu.MapList)
+        end
+      elseif menu ~= nil then
+        Try("provider tabs", AddTabs, menu, controller)
+      end
+      return menu
     end
     local choosing = Choosing(controller)
     Try("button hooks", WrapButtons, false)
@@ -1575,21 +2136,26 @@ local function AddCustomsCategory(items)
   end
   EnsureCustomEntries()
   local count = 0
-  for _, info in pairs(maps) do
-    if IsCustom(info) and info.session_mode == CoD.gameModeEnum then
-      count = count + 1
-    end
+  for _ in pairs(VisibleMaps(maps, CoD.gameModeEnum, true)) do
+    count = count + 1
   end
   if count == 0 then
     return
   end
   local current = maps[Engine.DvarString(nil, "ui_mapname")]
-  local onCustom = IsCustom(current) and current.session_mode == CoD.gameModeEnum
+  local onCustom = type(current) == "table" and IsCustom(current, Engine.DvarString(nil, "ui_mapname")) and current.session_mode == CoD.gameModeEnum
   if onCustom then
     for _, item in ipairs(items) do
       if type(item) == "table" and type(item.properties) == "table" then
         item.properties.selectIndex = false
       end
+    end
+  end
+  for _, item in ipairs(items) do
+    if type(item) == "table" and type(item.properties) == "table" and
+      item.properties.category == CustomsCategory then
+      item.properties.selectIndex = onCustom
+      return
     end
   end
   table.insert(items, {
@@ -1617,13 +2183,6 @@ local function PrepareMaps(prepare, controller, list)
   end
   EnsureCustomEntries()
   local customs = perController.mapCategory == CustomsCategory
-  local only = {}
-  for id, info in pairs(maps) do
-    if IsCustom(info) == customs then
-      only[id] = info
-    end
-  end
-  CoD.mapsTable = only
   if customs then
     perController.mapCategory = 0
   end
@@ -1635,15 +2194,18 @@ local function PrepareMaps(prepare, controller, list)
   if not ok then
     error(result)
   end
-  return result
+  return NormalizeMapRows(result, CoD.gameModeEnum, customs)
 end
 
 local function PrepareZMMaps(prepare, controller, list)
-  if type(CoD.mapsTable) ~= "table" or not ModOwns(ZMMenuFile) then
+  if type(CoD.mapsTable) ~= "table" or Choosing(controller) then
     return prepare(controller, list)
   end
-  LogOnce("zm owned", "a loaded mod has its own zm map menu; custom maps are left to it")
-  return BuildWith(StockMaps(), prepare, controller, list)
+  if ExternalZMOwner() then
+    NormalizeCatalogEntries(CoD.mapsTable)
+    RemoveInjectedEntries()
+  end
+  return NormalizeZMRows(prepare(controller, list), controller)
 end
 
 local function RecoveryZMMaps(controller)
@@ -1696,6 +2258,12 @@ local ListPrepares = {
   ZMMapsList = PrepareZMMaps,
 }
 
+local function FrontendMenuReady()
+  local lui = rawget(_G, "LUI")
+  return type(lui) == "table" and type(lui.createMenu) == "table" and
+    type(lui.createMenu.main) == "function"
+end
+
 local function WrapListPrepare()
   if Tabs.listPrepareWrapped then
     return true
@@ -1719,7 +2287,7 @@ local function WrapListPrepare()
           return items
         end
         LogOnce("zm list recovery", "zm map list failed; using validated stock rows: " .. tostring(items))
-        return RecoveryZMMaps(prepareController)
+        return NormalizeZMRows(RecoveryZMMaps(prepareController), prepareController)
       end
     end
     return prepareList(list, controller, name, prepare, ...)
@@ -1728,6 +2296,10 @@ local function WrapListPrepare()
 end
 
 local function Install()
+  if not FrontendMenuReady() then
+    LogOnce("frontend deferred", "frontend menu is not ready; map hooks deferred")
+    return false
+  end
   WrapListPrepare()
   WrapMapsList()
   WrapCombatRecord()
@@ -1735,7 +2307,11 @@ local function Install()
   WrapChangeMap()
   Try("press hook", WrapButtonPress)
   Try("button hooks", WrapButtons, true)
-  EnsureCustomEntries()
+  if not ExternalZMOwner() then
+    EnsureCustomEntries()
+  else
+    RemoveInjectedEntries()
+  end
   local lists = type(DataSources.ZMMapsList) == "table" and DataSources.ZMMapsList.bo3Wrapped == true
   local status = "zm menu " .. tostring(Tabs.menuWrapped) .. ", mp menu " .. tostring(Tabs.changeMapWrapped == true) ..
     ", map lists " .. tostring(lists) .. ", list prepare " .. tostring(Tabs.listPrepareWrapped == true) ..

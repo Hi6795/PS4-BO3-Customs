@@ -2,7 +2,7 @@ name: BO3 Auto Build
 
 on:
   push:
-    branches: [nexus/standalone-converter]
+    branches: [main, nexus/standalone-converter]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   host:
-    if: github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter'
+    if: (github.repository == 'Zorian1337/PS4-BO3-Customs' && github.ref == 'refs/heads/main') || (github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install host regression dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang liblua5.4-0
+        run: sudo apt-get update && sudo apt-get install -y clang lua5.1 liblua5.4-0
       - name: Validate GitHub Actions workflows
         run: |
           curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
@@ -36,6 +36,7 @@ jobs:
 
   porter:
     needs: host
+    if: github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter'
     runs-on: windows-2025
     timeout-minutes: 45
     steps:
@@ -103,18 +104,27 @@ jobs:
 
   complete:
     needs: [host, porter, sprx]
-    if: always() && github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter'
+    if: always() && ((github.repository == 'Zorian1337/PS4-BO3-Customs' && github.ref == 'refs/heads/main') || (github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
       HOST_RESULT: ${{ needs.host.result }}
       PORTER_RESULT: ${{ needs.porter.result }}
       SPRX_RESULT: ${{ needs.sprx.result }}
+      REQUIRE_PORTER: ${{ github.repository == 'Hi6795/PS4-BO3-Customs' && github.ref == 'refs/heads/nexus/standalone-converter' }}
     steps:
       - name: Require every component before declaring this commit built
         run: |
-          if [ "$HOST_RESULT" != success ] || [ "$PORTER_RESULT" != success ] || [ "$SPRX_RESULT" != success ]; then
-            echo '::error::Full build is blocked. Check the host, Windows converter and Linux OpenOrbis SPRX jobs.'
+          if [ "$HOST_RESULT" != success ] || [ "$SPRX_RESULT" != success ]; then
+            echo '::error::Native build is blocked. Check the host checks and Linux OpenOrbis SPRX job.'
             exit 1
           fi
-          echo 'Host checks, offline converter checks and both builds passed. PS4 console validation is pending.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$REQUIRE_PORTER" = true ] && [ "$PORTER_RESULT" != success ]; then
+            echo '::error::The upstream full build is blocked. Check the Windows converter job.'
+            exit 1
+          fi
+          if [ "$REQUIRE_PORTER" = true ]; then
+            echo 'Host checks, offline converter checks and both builds passed. PS4 console validation is pending.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Host checks and the Linux OpenOrbis SPRX build passed. PS4 console validation is pending; the Windows converter job is upstream-only.' >> "$GITHUB_STEP_SUMMARY"
+          fi

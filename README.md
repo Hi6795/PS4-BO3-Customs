@@ -1,265 +1,131 @@
-<p align="center"><img src="Tool/logo.png" width="96" alt="PS4 .FF Porter"></p>
+<p align="center"><img src="Tool/logo.png" width="96" alt="BO3-Customs"></p>
 
-A tool to convert BO3 customs to PS4 and a SPRX to load them on HEN consoles.
+# BO3-Customs
 
-## What you need
+A PC converter for custom *Call of Duty: Black Ops III* maps and mods, with an experimental console SPRX loader for supported HEN environments.
 
-- A HEN console with BO3 **version 1.33** (**any region**).
-- **BO3 installed on PC**, plus the maps or mods you want to port.
-- The tool, `Console.zip` and the SPRX from the [Releases](../../releases) page.
+> **Release vs. development:** Install console packages only from [GitHub Releases](https://github.com/Zorian1337/PS4-BO3-Customs/releases). The latest `main` branch contains experimental SPRX/Lua source; passing host checks does **not** establish PS4/PS5 runtime stability. For current status, see [RESUME.md](RESUME.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), and the [PS4 stability roadmap](docs/PS4-STABILITY-ROADMAP-2026-11-17.md).
 
-## Getting started
+## Requirements
 
-1. Extract `Console.zip` and copy it to `/data/` on your console.
-2. Put the SPRX anywhere you like, preferably in `/data/BO3-Customs/`.
-3. Run the tool, drop a Steam map or mod into it, press **Convert** and wait for it to finish.
-4. Copy the converted map into `/data/BO3-Customs/usermaps/`. Mods go in `/data/BO3-Customs/mods/`.
-5. Launch the game and load the SPRX with your preferred method.
+- A supported HEN console with **BO3 version 1.33** (any region).
+- BO3 installed on PC, plus the custom maps or mods you intend to convert.
+- The converter, `Console.zip`, and a matching SPRX from an approved [release](https://github.com/Zorian1337/PS4-BO3-Customs/releases).
 
-If your console runs an FTP server, the tool does steps 1, 2 and 4 for you: see **Sending to the console**.
+## Quick start
 
-## The tool
+1. Extract `Console.zip` and copy its console contents to `/data/`.
+2. Put the matching SPRX in `/data/BO3-Customs/` (or another location supported by your loader).
+3. Open the PC converter; add a BO3 map or mod and select **Convert**.
+4. Copy converted maps to `/data/BO3-Customs/usermaps/<map>/` and mods to `/data/BO3-Customs/mods/<mod>/`.
+5. Start BO3, load the SPRX using your console's supported method, and choose the content in-game.
 
-- **Convert**: drop maps or mods in, or use **Add** to pick from what you have installed.
-- **Converted**: everything you have converted, ready to send to the console.
-- **Community**: maps and mods that are already converted, ready to download.
-- **Installed**: what is on your console. Maps and mods can be removed from here.
-- **Settings**: your console, where maps are sent, and updates.
+External or USB storage can use `BO3-Customs/usermaps/` and `BO3-Customs/mods/` at the drive root. Console settings, logs and saves stay under `/data/BO3-Customs/`.
 
+## SPRX features
 
-## Sending to the console
+The experimental SPRX provides the following console features. Availability
+also depends on the game build, loader, installed companion Lua and converted
+content; this table describes implemented support, not a promise that every
+third-party map or mod works.
 
-1. Open **Settings**, enter your console's IP address and press **Test**.
-   The port is 2121 unless you add another, like `192.168.1.50:21`.
-2. **Console files** downloads `Console.zip` and the newest SPRX and sends them to the console.
-3. Press **Send to console** on anything you converted or downloaded.
+| Feature | Implemented behavior | Validation and limits |
+| --- | --- | --- |
+| Maps and storage | Discovers converted usermaps on internal, USB and extended storage; routes fastfiles, XPAKs, sounds and preview images | Content must be converted for the target; discovery does not prove playability |
+| Map selection | Standard/Customs categories, canonical installed-map routing, alias/duplicate filtering, refresh, preview details and uninstall prompts | Ambiguous map identities are not guessed; provider menus may differ |
+| Mods | Selects mod stacks, applies zone changes through frontend reloads and tracks mod asset ownership | Mods can conflict with each other or require unsupported PC functions |
+| Lua compatibility | Loads companion scripts with internal-first lookup; provides selected missing PC helpers and footer components; preserves provider callbacks | Partial compatibility layer, not a PC runtime; external DLL features may remain unavailable |
+| UI lifetime and recovery | Retains borrowed mod bytecode within bounded arenas, validates source ranges, and retries compatibility injection after a frontend error only when a new frontend generation or successful `main` menu registration is observed | It does not repair arbitrary third-party Lua exceptions; some failures require fully restarting BO3 |
+| Input | Keyboard/mouse bindings, mouse settings and menu pointer/touchpad integration | Hardware, menu-provider and gameplay behavior require console testing |
+| Local preferences | Persists configuration and separates map/mod saves under `/data/BO3-Customs/` | A third-party script can still use its own incompatible save format |
+| LAN sharing | Missing-content checks, transfer prompts/progress, lobby map status and supported player-menu actions | Depends on compatible peers, host state and network reachability; not public matchmaking support |
+| Engine compatibility | Targeted asset, script, zone, image/streaming, frontend, frame-limit and split-screen adaptations | Signature/version dependent; no guarantee against kernel panics or GPU hangs |
+| Debug diagnostics | UI/LobbyVM and GSC/CSC errors, asset fallbacks, transition/ownership details, stall/GPU progress and persistent error capture | Debug candidates only for some features; reporting an error does not repair its cause |
+| Diagnostic tools | Read-only log collection and localized UI-error recognition, including `ERRUR IU` | Original error text and stacks are preserved for investigation |
 
-- **Auto-FTP** sends everything by itself as soon as it is converted or downloaded.
-- **Send to** picks where maps and mods go: the console's own storage, a USB drive or extended storage.
+### Compatibility and known limits
 
-## Saves
+Host regression checks exercise argument forwarding, ownership, storage bounds,
+menu recovery and Lua compatibility with mocks. The native build checks the
+SPRX container and loader metadata. Neither verifies gameplay on a console.
+See [the current handoff](RESUME.md) and [investigation notes](docs/INVESTIGATION-2026-11-02-LOBBY-UI.md)
+for evidence and remaining checks.
 
-Mods and maps that save (stats, settings) keep their files in `/data/BO3-Customs/saves/<mod or map>/`.
+The dev.58 capture requesting **`zm_waffle_tower`** fails during UI module
+validation before it demonstrates a successful map load. It also contains
+separate DS4C frontend-camera script errors. The exact-range validator is now
+corrected to accept readable chunks spanning more than eight adjacent memory
+regions, while continuing to reject holes and unreadable memory. This is a
+generic loader correction; Waffle Tower gameplay and the DS4C camera behavior
+still require a new console run. Do not treat this map as console-verified yet.
 
-## Recovering from a broken mod
+The separate DS4C frontend capture reports a stripped-code nil-index while
+loading its progression UI, followed by missing `main` and `Lobby` menus. The
+current source can now retry compatibility injection after the engine
+successfully rebuilds `main`; this recovery guard does not prevent the original
+third-party nil access. The error's exact nil operand remains unknown, and the
+mod fastfile payload could not be decoded by the current host bytecode reader.
+See the [DS4C UI investigation](docs/INVESTIGATION-2026-11-02-DS4C-UI.md).
 
-Fully close BO3 and launch it again. Selected mods start disabled on a fresh game
-process; `active_mod.txt` is not automatically loaded. This remains true if the
-console cannot delete that file. Returning to the main menu or restarting a map
-is not a full restart and can retain loaded mod code.
+### Converter tabs
 
-Once back in the menu, leave the broken mod unticked. To remove it, close BO3
-and remove only that mod's folder from the location where it was installed:
-`/data/BO3-Customs/mods/` or the external drive's `BO3-Customs/mods/` folder.
-Installed files and map/mod saves are separate; removing a mod does not require
-removing your game save or the `BO3-Customs/saves/` folder.
+| Tab | Purpose |
+| --- | --- |
+| **Convert** | Add installed or downloaded PC maps/mods and convert them |
+| **Converted** | Review content ready to transfer |
+| **Community** | Browse available converted content |
+| **Installed** | Review or remove installed content |
+| **Settings** | Configure FTP, destinations and updates |
 
-If a host sends the same broken mod again, avoid rejoining that lobby until the
-host disables or replaces it. Host-session activation can load mods again after
-startup. Menu recovery can automatically untick a local UI mod whose menus fail
-to build, but it cannot recover from every native crash or freeze; use a full
-restart in that case.
+### Send by FTP
 
-## USB and extended storage
+In **Settings**, enter the console's IP address and select **Test**. The default port is **2121**, or specify a different one (for example, `192.168.1.50:21`). **Console files** can transfer the approved console bundle and SPRX; **Send to console** transfers selected content. **Auto-FTP** transfers items after conversion/download. Choose internal, USB or extended storage as the destination.
 
-Maps and mods can also sit on a USB drive or extended storage, in a `BO3-Customs` folder at the root of the drive
-(`BO3-Customs/usermaps/` and `BO3-Customs/mods/`). Everything else stays in `/data/BO3-Customs/`.
+## Multiplayer and saved content
 
-## LAN games
+For System Link games and compatible tunnels, participating consoles need the SPRX. Missing map/mod transfers and prompts depend on the same compatible content and host session state. Successful download alone does not guarantee that a mod was activated successfully.
 
-Everyone needs this SPRX.
+Mod and map saves are kept separately under `/data/BO3-Customs/saves/<mod-or-map>/`. Uninstalling content does not require deleting those saves.
 
-- **Downloads**: missing the host's map or mods? They download, then you load in. Works on one network or between homes
-  over any System Link tunnel. Circle cancels; the next join resumes.
-- **Missing maps**: players without the map get a "MISSING MAP", "MISSING DLC" or "DOWNLOADING" card, and the host's
-  map list shows how many are missing each map. Starting while someone is downloading asks first.
-- **Player menu**: select a player to promote to host, kick, ban or mute. Promoting switches to Shadows of Evil first
-  if anyone is missing the map.
+## Recover from a broken mod
 
-## Found a problem?
+Fully close BO3 and reopen it. On a fresh process, locally selected mods are not automatically activated from `active_mod.txt`. Leave the failing mod deselected. If necessary, close BO3 before deleting **only** that mod's installed folder; do not delete your game saves.
 
-[Open an issue](../../issues) and provide `/data/BO3-Customs/log.txt` from your console.
-Grab it before you start the game again: every launch starts a new log.
+Returning to the main menu is **not** a full process restart: custom code or assets can remain loaded. Host-selected content may be activated again when joining a lobby. The in-game menu has limited recovery support, but it cannot recover every native crash or GPU hang.
 
-Also attach the tool's log for the map that causes the issue: press **Log** in the tool, then **Save**.
-If the tool was closed since, its logs are in `work\analysis\gui_logs` beside the tool.
+## Troubleshooting and diagnostics
 
-### DEBUG GPU/streaming captures (dev.26)
+- Open an [issue](https://github.com/Zorian1337/PS4-BO3-Customs/issues) describing the console model, BO3 version, exact SPRX build, map, mod stack, storage destination and reproducible steps.
+- Preserve `/data/BO3-Customs/log.txt` **before restarting BO3**, because each process start replaces the normal session log.
+- Supported DEBUG candidates can also write `/data/BO3-Customs/crash-errors.log`, which persists across process restarts. Never publish private console identifiers or unrelated captures.
+- For black-screen or GPU-stall reports, include surrounding `[GPU]`, `[Stream]`, `[Blobs]` and `[Stall]` lines. Current source distinguishes GPU job submission from completion and separates loading lighting blobs from resident ones; neither is a standalone proof of a GPU defect.
+- If possible, compare the **same converted map** with mods disabled on internal and external storage. Save the converter's analysis log using **Log → Save**.
 
-The source now adds `[GPU]` records to the existing `/data/BO3-Customs/log.txt`
-and debug-output path. They run on the existing watchdog, with up to seven
-early checkpoints in the first 30 seconds of a custom level and snapshots at
-the existing stall-report intervals. No extra rendering-thread logging, GPU
-queue resets or forced completion values are used.
+See [console diagnostics](tools/console_diagnostics/README.md) for read-only log collection and [development status](docs/DEVELOPMENT.md) for limitations and console validation.
 
-Each capture includes the copied level/routed-mod context, observed GPU
-completed/waited/building frame values, changes since the previous sample,
-client-frame age, asset-link counter, pending streaming, missing required image
-and mesh parts, lighting-blob counts and sound-loading fraction. Unreadable
-fields are marked unavailable; their zero values must not be interpreted as
-successful loading. Resource counters are observations taken over time, not an
-atomic engine snapshot or an automatic crash diagnosis.
+## Development
 
-An unchanged GPU value alone does not prove a GPU fault: the CPU may have
-stopped submitting work. Include the surrounding `[Stall]` thread samples,
-`[Stream]` entries and engine errors so those cases can be distinguished.
-Loading/early-level stalls and later engine-idle stalls are labeled separately.
-Compute-record snapshots repeat on the bounded stall rounds for comparison.
+Start with [RESUME.md](RESUME.md), [AGENTS.md](AGENTS.md) and [docs/WORKFLOW.md](docs/WORKFLOW.md). The source includes the SPRX, companion Lua, the converter, and host regression checks.
 
-For a useful report, start a fresh BO3 process, reproduce one failing map run,
-and save the log before starting BO3 again. Record PS4/PS5, the exact SPRX build,
-map/version, internal or external storage and every enabled mod. If possible,
-compare the identical converted files internally and externally with mods off.
-The existing diagnostic memory buffer is capped at 256 KiB per game process;
-fresh runs preserve room for the failure instead of accumulating unrelated runs.
-These additions are included in dev.26 DEBUG. They collect evidence and do not
-by themselves fix or prove the cause of a map freeze.
+On Windows, `RESUME_WORK.cmd` prints a compact status summary and `CHECK_SOURCE.cmd` runs source checks using the configured environment. These commands do **not** create an SPRX release. Native builds require a compatible toolchain and explicit approval for this project's development workflow; see the [build workflow](docs/WORKFLOW.md).
 
-## Console layout
+Pushing to this repository's `main` also runs **BO3 Auto Build** in GitHub
+Actions. It compiles the PS4 SPRX and stores a run-specific artifact; it does
+not publish a release. Published GitHub releases can be
+announced to Discord using the `DISCORD_WEBHOOK_URL` Actions secret. Setup and
+behavior are documented in [the build guide](.github/BO3_AUTOBUILD.md).
 
-<details>
-<summary>Every file BO3-Customs uses on the console</summary>
+The converter can be published separately using the project's documented .NET toolchain:
 
-```text
-/data/BO3-Customs/
-├── BO3-Customs.sprx
-├── config.cfg
-├── log.txt
-├── active_mod.txt
-├── ui_scripts/
-│   ├── graphics.lua
-│   ├── kbm_strings.lua
-│   ├── mapselect.lua
-│   ├── maptable.lua
-│   ├── mods.lua
-│   ├── mouse.lua
-│   └── restart.lua
-├── lui/
-│   ├── lua/
-│   │   └── lobby/
-│   │       └── lobbysteam.lua
-│   └── ui/
-│       ├── t6/
-│       │   └── menus/
-│       │       └── keyboardtextfield.lua
-│       ├── t7/
-│       │   └── utility/
-│       │       ├── modsutility.lua
-│       │       ├── pcutility.lua
-│       │       └── starterpackutility.lua
-│       └── uieditor/
-│           ├── menus/
-│           │   ├── lobby/
-│           │   │   └── common/
-│           │   │       └── lobbyserverbrowseronline.lua
-│           │   ├── mods/
-│           │   │   └── menumodsload.lua
-│           │   ├── pc/
-│           │   │   ├── keyboardinputoverlay.lua
-│           │   │   ├── serverbrowserfilters.lua
-│           │   │   └── serversettings.lua
-│           │   └── core_patch_pc_require.lua
-│           └── widgets/
-│               ├── charactercustomization/
-│               │   ├── tauntbindswidget.lua
-│               │   └── tauntwidget.lua
-│               ├── hud/
-│               │   └── console/
-│               │       ├── console.lua
-│               │       ├── consoleentry.lua
-│               │       ├── consoleentrycontainer.lua
-│               │       ├── consoleicon.lua
-│               │       └── consoletext.lua
-│               ├── lobby/
-│               │   ├── common/
-│               │   │   └── splitscreenlobbybuttonpc.lua
-│               │   └── lists/
-│               │       └── lobbymembermp45.lua
-│               ├── mods/
-│               │   ├── entrymodsload.lua
-│               │   └── widgetmodsload.lua
-│               ├── pc/
-│               │   ├── choosecharacter/
-│               │   │   └── choosecharacter_cardclickbutton.lua
-│               │   ├── craft/
-│               │   │   ├── craftemblemeditmouseinstructions.lua
-│               │   │   └── craftsideselectorbutton.lua
-│               │   ├── serverbrowser/
-│               │   │   ├── serverbrowserbutton.lua
-│               │   │   ├── serverbrowsercheckbox.lua
-│               │   │   ├── serverbrowserdetails.lua
-│               │   │   ├── serverbrowserflag.lua
-│               │   │   ├── serverbrowserheader.lua
-│               │   │   ├── serverbrowserheadericoncolumn.lua
-│               │   │   ├── serverbrowserheadernamedcolumn.lua
-│               │   │   ├── serverbrowserplayerrow.lua
-│               │   │   ├── serverbrowserrow.lua
-│               │   │   └── serverbrowserrowinternal.lua
-│               │   └── utility/
-│               │       ├── inputtextfield.lua
-│               │       ├── starterpackwatermark.lua
-│               │       └── textinputwidget.lua
-│               └── horizontalscrollingtextbox_14pt.lua
-├── zone/
-│   ├── snd/
-│   │   ├── all/
-│   │   │   ├── zm_levelcommon.all.sabl
-│   │   │   └── zm_levelcommon.all.sabs
-│   │   └── en/
-│   │       ├── zm_levelcommon.en.sabl
-│   │       └── zm_levelcommon.en.sabs
-│   ├── en_zm_levelcommon.ff
-│   ├── en_zm_levelcommon.xpak
-│   ├── zm_levelcommon.ff
-│   └── zm_levelcommon.xpak
-├── saves/
-│   └── <mod or map>/
-│       └── ...                    files a mod or map saves, like its stats and settings
-├── mods/
-│   └── <mod>/
-│       ├── workshop.json
-│       ├── previewimage.png
-│       ├── core_mod.ff
-│       ├── zm_mod.ff
-│       └── ...
-└── usermaps/
-    └── <map>/
-        ├── previewimage.png
-        ├── loadingimage.png
-        ├── workshop.json
-        ├── <map>.ff
-        ├── <map>.xpak
-        ├── <lang>_<map>.ff
-        ├── <lang>_<map>.xpak
-        ├── snd/
-        │   └── <lang>/
-        │       ├── <map>.<lang>.sabl
-        │       └── <map>.<lang>.sabs
-        └── video/
-            └── <name>.mkv
-```
-
-Maps and mods on a USB drive or extended storage use the same `usermaps/` and `mods/` layout in a `BO3-Customs` folder at the root of the drive.
-
-</details>
-
-## Building
-
-- **The SPRX**: VS 2022, PS4 SDK 12.00, .NET 10.0 SDK and Python 3.
-- **The tool**: .NET 10.0 SDK.
-
-```text
+```powershell
 cd Tool/Porter
 dotnet publish src/FFPorter.Desktop.T7/FFPorter.Desktop.T7.csproj -p:PublishProfile=FolderProfile
 ```
 
-The single exe lands in `Tool/Porter/publish/`.
+The published executable is placed under `Tool/Porter/publish/`.
 
-## Credits
+## Credits and license
 
-- **ItsJokerZz** — SPRX and port development.
-- **flatz** — `downgrade_elf.py` and `make_fself.py`.
+Originally developed by **ItsJokerZz**, with contributions from project maintainers and community contributors. **flatz** provided `downgrade_elf.py` and `make_fself.py`.
 
-## License
-
-GPL-3.0-or-later — see [LICENSE](LICENSE).
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
