@@ -950,17 +950,21 @@ static int AddPackage(const char* name, bool map, const char* folder, const char
 
 static bool FindPackageFile(const Package& package, const char* rel, char* out, size_t size)
 {
-    SceKernelStat st;
-    snprintf(out, size, "%s/%s", package.folder, rel);
-
-    if (sceKernelStat(out, &st) == 0)
-        return true;
-
-    if (!package.alternate[0])
+    if (!out || !size)
         return false;
-
-    snprintf(out, size, "%s/%s", package.alternate, rel);
-    return sceKernelStat(out, &st) == 0;
+    out[0] = 0;
+    SceKernelStat st;
+    const char* folders[] = {package.folder, package.alternate};
+    for (const char* folder : folders)
+    {
+        if (!folder[0])
+            continue;
+        const int length = snprintf(out, size, "%s/%s", folder, rel);
+        if (length >= 0 && (size_t)length < size && sceKernelStat(out, &st) == 0)
+            return true;
+    }
+    out[0] = 0;
+    return false;
 }
 
 static void ScanUsermaps(const char* data)
